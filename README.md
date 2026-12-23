@@ -1,0 +1,138 @@
+# Jarvis · Skydive (Windows)
+
+给 OpenAI **Skydive**（ChatGPT 桌面版里的电脑操控功能）加一个“贾维斯”外壳：说话、待命、提醒、自动收手。
+**并且可以直接对它说话**：常开麦克风 → 本地 Vosk 识别 → 唤醒词“贾维斯” → 指令交给本机 Hermes 智能体（带工具）去操作电脑 → 语音回报。
+
+思路和大量细节来自 macOS 开源项目 [plazatm/skydive-jarvis-voice](https://github.com/plazatm/skydive-jarvis-voice)（MIT，
+本地副本在 `reference/`），移植到 Windows 并补上中文语音与语音控制。
+
+## 它做什么
+
+| 能力 | 做法 |
+|---|---|
+| **让 Skydive 开口** | 说 `Ctrl+Alt+J` 唤出左下角 **JARVIS 说话条**，打字回车 → 本机播放神经语音（英文 `en-GB-RyanNeural`，中文 `zh-CN-YunyangNeural`，自动按内容选） |
+| **不抢话** | 多条排队，逐条完整播放；说话时底部显示 `● JARVIS SPEAKING`，有排队时显示 `(+n)`；`Ctrl+Alt+.` 或点徽标立刻停 |
+| **焦点不留痕** | 说话条关闭后把焦点还给原来的窗口；开着不输入 **20 秒自动收起**；焦点被别人抢走（点了别的窗口）时立即收起，不会留一个打不进字的空条 |
+| **问候** | 检测到 `Skydive.exe` 启动（还在连接、麦克风未开）时问候一次：“晚上好，先生。” 问候语音启动时预渲染，秒出 |
+| **空闲提醒** | Skydive 在聆听但你离开键鼠超过 `remind_after`（默认 5 分钟）→ 右上角弹出提醒面板：**停止 Skydive** / **继续聆听**（后者静默 15 分钟），并念一句“Skydive 还在听，先生。” |
+| **自动停止** | Skydive 闲着 **且** 你离开超过 `stop_after`（默认 10 分钟）→ 倒计时 30 秒（你一动键鼠就取消）→ 停止。**每次聆听只自动尝试一次** |
+| **安全停止** | 先把 Skydive 窗口提到前台并**确认焦点在它身上**才按 `Esc`，等 0.25 秒再确认、再按 `Esc`；最多等 3 秒确认麦克风释放，然后把焦点还回去。焦点不对就放弃，绝不把 Esc 发到别的程序 |
+| **托盘** | 说话、停止、重播、声音选择、语言、提醒/自动停止开关、说话条位置（左下/右下/顶部居中） |
+| **单实例** | 已有副本在跑时再启动直接退出 |
+
+## 语音控制：直接对它说话
+
+唤醒词 **“贾维斯”**（也认“小贾”“jarvis”和常见误识别），然后直接说指令：
+
+- 「贾维斯，现在几点了」——一句话说完（唤醒词+指令）
+- 「贾维斯」→ 它答“在，先生。” → 10 秒内说「打开记事本」
+- 每次回答后还有 10 秒“接着说”的窗口（像小爱同学），不用再喊唤醒词
+- 说「安静」「别说话」立刻停掉正在播报的语音
+
+链路：麦克风(WDM-KS 独占) → 16 kHz 重采样 → 本地 Vosk 中文模型（`models/vosk-model-cn-0.22`，1.3 GB，优先；缺失则退到
+small 模型）→ 唤醒词正则（含“假为师/加维斯/贾伟…”等误识别写法）→ 指令文本 → `hermes -z <prompt>` 无头跑
+一轮 Hermes（带终端、computer-use 等工具，能把事真的做了）→ 回复先显示 `◆ 正在处理，先生…` 徽标 → 再朗读。
+
+- 提示词模板：`voice_prompt.txt`（`{{COMMAND}}` 是识别出的指令），改它就能改贾维斯的人设和纠错规则。
+- 安全：说出的话在本机识别，只有识别后的文字会发给 Hermes；贾维斯自己播报时麦克风自动静音，不会被自己唤醒。
+- 本机注意事项：这台机器的麦克风只有 **WDM-KS 内核流** 能出数据（MME/DS/WASAPI 全是 0 回调），所以程序启动时会自动
+  探测可用设备并把序号写进日志；WDM-KS 是独占打开——**贾维斯开着语音控制时别的软件可能用不了麦克风**，可在托盘里
+  关掉“语音控制 ‘贾维斯’（麦克风）”。`--status` 可以看选中的麦克风。
+- 改设备/换模型：`--mic-device N`（写进 config 的 `mic_device`）；删掉 `models/vosk-model-cn-0.22` 就退回小模型。
+- 首次启动加载大模型约 15 秒，之后才进入监听（日志里出现 `[voice-in] listening`）。
+
+测试：
+
+```bash
+.venv\Scripts\python.exe tests\test_listener.py          # 离线喂 wav，验证唤醒/指令切分（PASS）
+.venv\Scripts\python.exe tests\make_wake_wavs.py         # 重新生成测试用 wav
+.venv\Scripts\python.exe run.py --simulate-voice "打开记事本"   # 跳过麦克风，直接走完整指令链路
+```
+
+## 运行
+
+```bash
+cd C:\Users\li\jarvis-skydive
+.venv\Scripts\pythonw.exe run.py            # 无控制台窗口
+```
+
+开机自启：把 `run.py` 的快捷方式（目标填 `.venv\Scripts\pythonw.exe`，参数 `run.py`，起始位置本目录）放进
+`shell:startup`。
+
+### 常用参数
+
+| 参数 | 说明 |
+|---|---|
+| `--status` | 打印当前检测状态（是否在聆听、Skydive 进程、键鼠空闲）后退出 |
+| `--remind-after S` / `--stop-after S` / `--countdown S` / `--snooze S` | 临时覆盖计时（不写入 config.json） |
+| `--no-auto-stop` / `--no-speak` / `--no-greet` / `--no-monitor` | 本次运行关掉相应功能 |
+| `--speak "文本"` | 启动后念一句（试音） |
+| `--speak-and-exit "文本"` | 不启动界面，念完即退（探针） |
+| `--simulate` | 假装 Skydive 在聆听（UI 测试提醒流程） |
+| `--simulate-away` | 假装你离开了（配 `--simulate` 测自动停止） |
+
+## 让 Skydive 自己用说话条
+
+在 ChatGPT → 设置 → 集成 → Skydive → 自定义指令里粘贴 `skydive-custom-instructions.md` 里的段落（中文/英文两版）。
+Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、回车；看到 `● JARVIS SPEAKING` 消失再进行下一步。
+
+## 配置
+
+`config.json`：
+
+| 键 | 默认 | 含义 |
+|---|---|---|
+| `voice_en` / `voice_zh` | `en-GB-RyanNeural` / `zh-CN-YunyangNeural` | edge-tts 声音（托盘可换，另有 Thomas/Sonia/Libby、云希/晓晓/云健） |
+| `rate` | `-4%` | 语速微调 |
+| `lang` | `zh` | Jarvis 自己的台词语言（提醒、问候、结果提示） |
+| `greeting` | `true` | Skydive 启动时问候 |
+| `remind_after` | `300` | 键鼠无操作且 Skydive 在聆听 → 弹出提醒（秒） |
+| `stop_after` | `600` | 键鼠无操作达到该值且 Skydive 在聆听 → 自动停止倒计时（秒） |
+| `countdown` | `30` | 自动停止倒计时（秒） |
+| `snooze` | `900` | 点“继续聆听”后的静默期（秒） |
+| `speak_reminder` | `true` | 提醒时念一句 |
+| `auto_stop` | `true` | 走开后自动停止 |
+| `monitor` | `true` | 是否监视 Skydive |
+| `bar_position` | `bottomLeft` | 说话条位置：`bottomLeft` / `bottomRight` / `topCenter` |
+| `voice_control` | `true` | 麦克风语音控制（唤醒词“贾维斯”） |
+| `voice_followup` | `10` | 回答后免唤醒继续说话的秒数 |
+| `wake_words` | `["贾维斯","小贾","jarvis"]` | 唤醒词列表（另有一组常见误识别写法内置） |
+| `mic_device` | `null` | 强制 sounddevice 输入设备序号；`null`=启动时自动探测 |
+
+## 怎么判断 Skydive 的状态（以及局限）
+
+- **在聆听**：读 `HKCU\…\CapabilityAccessManager\ConsentStore\microphone`，看是否有 Skydive / OpenAI 相关进程的
+  `LastUsedTimeStart` 非零且 `LastUsedTimeStop` 为零（即麦克风正被占用）。不需要任何额外权限。
+- **启动问候**：`Skydive.exe` 进程出现（它在 `OpenAI.Codex_<…>` 包目录 `app\resources\skydive\` 里）视为“正在连接”。
+- **工作/空闲**：无法像 macOS 那样读 Skydive 面板，所以用**键鼠空闲时长**代替——Skydive 在操作时会注入输入、
+  你操作时也会重置空闲，所以“空闲”同时意味着 Skydive 没事干。`remind_after` 同时也充当“你还在用电脑”的门槛。
+- **局限**：安静地不操作键鼠、只说话让 Skydive 干活时，可能被误判为空闲（提醒会弹，但 30 秒用户活动宽限 / 自动停止要
+  键鼠真的长时间无操作，误伤概率低）。`--status` 可随时核对检测结果。
+- 停止后焦点会还给原窗口；Skydive 的 `Esc Esc` 行为以官方文档为准（macOS 文档写的，Windows 版实现相同）。
+
+## 测试
+
+```bash
+.venv\Scripts\python.exe tests\hotkey_probe.py "Good evening, sir."   # 走真实热键，校验焦点切换
+.venv\Scripts\python.exe tests\screen_probe.py                        # 说话条 / 徽标 / 停止的像素校验
+.venv\Scripts\python.exe tests\win_probe.py <pid>                     # 列出进程的顶层窗口
+.venv\Scripts\python.exe run.py --simulate --simulate-away --remind-after 2 --stop-after 3 --countdown 2
+```
+
+日志：`jarvis.log`。
+
+## 文件
+
+```
+run.py                     启动入口
+voice_prompt.txt           语音指令交给 Hermes 时的提示词模板（{{COMMAND}}）
+models/                    Vosk 中文模型：vosk-model-cn-0.22（大，首选）+ vosk-model-small-cn-0.22（备用）
+jarvis/app.py              主程序：状态机、托盘、HUD（说话条/徽标/提醒面板）、语音指令调度
+jarvis/listener.py         麦克风 → Vosk 流式识别 → 唤醒词/指令切分 → 回调
+jarvis/voice.py            edge-tts + ffmpeg + MCI 播放（可停止、可排队、可预渲染）
+jarvis/watcher.py          麦克风占用注册表读取、Skydive 进程检测
+jarvis/winutil.py          Win32：前后台窗口、焦点、SendInput、进程、单实例互斥
+jarvis/hotkeys.py          RegisterHotKey 热键线程
+tests/                     探针（热键、像素、窗口、监听状态机）
+reference/                 上游 macOS 项目副本（仅参考，MIT）
+```

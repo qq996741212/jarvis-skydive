@@ -1,0 +1,256 @@
+"""Local Jarvis voice engine: edge-tts (neural voices) + ffmpeg + winsound.
+
+English replies use a composed British male voice; replies in Chinese are read
+by a calm Mandarin male voice (auto-detected per line).
+"""
+import asyncio
+import ctypes
+import hashlib
+import queue
+import re
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import edge_tts
+
+winmm = ctypes.windll.winmm
+
+
+def mci(cmd):
+    """Send one MCI string command; returns the reply text ('' when none)."""
+    buf = ctypes.create_unicode_buffer(512)
+    rc = winmm.mciSendStringW(cmd, buf, 512, None)
+    if rc:
+        err = ctypes.create_unicode_buffer(256)
+        winmm.mciGetErrorStringW(rc, err, 256)
+        raise RuntimeError(f"mci '{cmd}' failed: {err.value}")
+    return buf.value
+
+ROOT = Path(__file__).resolve().parent.parent
+CACHE = ROOT / "cache"
+CACHE.mkdir(exist_ok=True)
+
+VOICES_EN = {
+    "Ryan · calm male": "en-GB-RyanNeural",
+    "Thomas · formal male": "en-GB-ThomasNeural",
+    "Sonia · female": "en-GB-SoniaNeural",
+    "Libby · female": "en-GB-LibbyNeural",
+}
+VOICES_ZH = {
+    "云扬 · 沉稳男声": "zh-CN-YunyangNeural",
+    "云希 · 年轻男声": "zh-CN-YunxiNeural",
+    "晓晓 · 女声": "zh-CN-XiaoxiaoNeural",
+    "云健 · 有力男声": "zh-CN-YunjianNeural",
+}
+
+_FALLBACK_FFMPEG = Path(
+    r"C:\Users\li\AppData\Local\hermes\tools\ffmpeg-9.0.1-win32-x64\bin\ffmpeg.exe")
+
+CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+
+
+def is_chinese(text):
+    letters = [c for c in text if c.isalpha() or CJK_RE.match(c)]
+    if not letters:
+        return False
+    cjk = sum(1 for c in letters if CJK_RE.match(c))
+    return cjk / len(letters) > 0.3
+
+
+def find_ffmpeg():
+    for cand in (shutil.which("ffmpeg"), str(_FALLBACK_FFMPEG)):
+        if cand and Path(cand).exists():
+            return cand
+    raise RuntimeError("ffmpeg not found (needed to turn edge-tts mp3 into wav)")
+
+
+FFMPEG = find_ffmpeg()
+
+
+def speechify(text):
+    """Turn a chat-style reply into something worth hearing."""
+    text = text.strip()
+    text = re.sub(r"```.*?```", " 代码我已经放在屏幕上了，先生。 ", text, flags=re.S)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"(?m)^\s*#{1,6}\s*", "", text)
+    text = re.sub(r"(?m)^\s*[-*+]\s+", "", text)
+    text = re.sub(r"[*_>|]", " ", text)
+    text = re.sub(r"https?://\S+", " 链接 ", text)
+    text = re.sub(r"[A-Za-z]:\\[^\s,;)\"']+", " 文件路径 ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > 800:
+        cut = text[:800]
+        text = cut[:cut.rfind(" ")] + " 剩下的内容在屏幕上。"
+    return text
+
+
+async def _synth(text, voice, rate, out_path):
+    comm = edge_tts.Communicate(text, voice, rate=rate)
+    await comm.save(str(out_path))
+
+
+class Speaker:
+    """Serialised speech queue with stop / replay support."""
+
+    def __init__(self, voice_en="en-GB-RyanNeural", voice_zh="zh-CN-YunyangNeural",
+                 rate="-4%", on_state=None, log=print):
+        self.voice_en = voice_en
+        self.voice_zh = voice_zh
+        self.rate = rate
+        # on_state(speaking: bool, waiting: int) is called from worker threads
+        self.on_state = on_state or (lambda speaking, waiting: None)
+        self.log = log
+        self._q = queue.Queue()
+        self._gen = 0
+        self._last = None
+        self._busy = False
+        self._mci_lock = threading.Lock()
+        self._device_open = False
+        self._worker = threading.Thread(target=self._run, daemon=True, name="jarvis-voice")
+        self._worker.start()
+
+    # --- public API -------------------------------------------------------
+    def voice_for(self, text):
+        return self.voice_zh if is_chinese(text) else self.voice_en
+
+    def say(self, text, interrupt=False):
+        clean = speechify(text)
+        if not clean:
+            return
+        if interrupt:
+            self.stop()
+        self._last = clean
+        self._q.put((self._gen, clean))
+        if self._busy:
+            self._notify()  # queue count changed while already speaking
+
+    def replay(self):
+        if self._last:
+            self._q.put((self._gen, self._last))
+            if self._busy:
+                self._notify()
+
+    def stop(self):
+        self._gen += 1
+        dropped = self._q.qsize()
+        while not self._q.empty():
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        with self._mci_lock:
+            if self._device_open:
+                try:
+                    mci("stop jarvis")
+                    mci("close jarvis")
+                except Exception:
+                    pass
+                self._device_open = False
+        if dropped:
+            self.log(f"[voice] stopped; dropped {dropped} waiting")
+        self._busy = False
+        self._notify()
+
+    def prewarm(self, texts):
+        """Render audio now so the first greeting plays instantly (no network wait)."""
+        def work():
+            for t in texts:
+                clean = speechify(t)
+                if not clean:
+                    continue
+                try:
+                    self._render(clean)
+                except Exception as exc:
+                    self.log(f"[voice] prewarm failed: {exc}")
+        threading.Thread(target=work, daemon=True, name="jarvis-prewarm").start()
+
+    @property
+    def speaking(self):
+        return self._busy
+
+    @property
+    def waiting(self):
+        return self._q.qsize()
+
+    # --- internals --------------------------------------------------------
+    def _notify(self):
+        try:
+            self.on_state(self._busy, self._q.qsize())
+        except Exception:
+            pass
+
+    def _run(self):
+        while True:
+            gen, text = self._q.get()
+            if gen != self._gen:
+                self._notify()
+                continue
+            self._busy = True
+            self._notify()
+            try:
+                wav = self._render(text)
+                if gen == self._gen:
+                    self._play(wav, gen)
+            except Exception as exc:  # keep the companion alive
+                self.log(f"[voice] speech failed: {exc}")
+            finally:
+                if gen == self._gen:
+                    self._busy = False
+                    self._notify()
+
+    def _play(self, wav, gen):
+        with self._mci_lock:
+            try:
+                mci("close jarvis")
+            except Exception:
+                pass
+            mci(f'open "{wav}" type waveaudio alias jarvis')
+            self._device_open = True
+            mci("play jarvis")
+        try:
+            while True:
+                time.sleep(0.05)
+                if gen != self._gen:
+                    break
+                with self._mci_lock:
+                    mode = mci("status jarvis mode").strip().lower()
+                if mode != "playing":
+                    break
+        finally:
+            with self._mci_lock:
+                try:
+                    mci("stop jarvis")
+                    mci("close jarvis")
+                except Exception:
+                    pass
+                self._device_open = False
+
+    def _render(self, text):
+        voice = self.voice_for(text)
+        key = hashlib.sha1(f"{voice}|{self.rate}|{text}".encode()).hexdigest()[:20]
+        wav = CACHE / f"{key}.wav"
+        if wav.exists() and wav.stat().st_size > 1000:
+            return wav
+        mp3 = CACHE / f"{key}.mp3"
+        last = None
+        for _ in range(2):
+            try:
+                asyncio.run(_synth(text, voice, self.rate, mp3))
+                last = None
+                break
+            except Exception as exc:
+                last = exc
+        if last:
+            raise last
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(mp3), str(wav)],
+                       check=True, timeout=60)
+        try:
+            mp3.unlink()
+        except OSError:
+            pass
+        return wav

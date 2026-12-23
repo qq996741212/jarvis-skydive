@@ -1,0 +1,19 @@
+{
+  "voice_en": "en-GB-RyanNeural",
+  "voice_zh": "zh-CN-YunyangNeural",
+  "rate": "-4%",
+  "greeting": true,
+  "lang": "zh",
+  "remind_after": 300,
+  "stop_after": 600,
+  "countdown": 30,
+  "snooze": 900,
+  "speak_reminder": true,
+  "auto_stop": true,
+  "monitor": true,
+  "bar_position": "bottomLeft",
+  "voice_control": true,
+  "voice_followup": 10,
+  "mic_device": null,
+  "wake_words": ["贾维斯", "小贾", "jarvis"]
+}

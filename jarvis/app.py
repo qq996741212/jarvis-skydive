@@ -1,0 +1,1073 @@
+"""Jarvis companion for Skydive on Windows: voice, speak bar, reminder panel, tray.
+
+Ported behaviours from plazatm/skydive-jarvis-voice (macOS): speak bar with idle
+auto-close, "speaking" badge with queue count, idle reminder panel with
+Stop / Keep listening, guarded auto-stop countdown, per-start greeting from
+pre-rendered audio, single instance.
+"""
+import argparse
+import ctypes
+import datetime
+import json
+import logging
+import queue
+import re
+import shutil
+import subprocess
+import threading
+import time
+import traceback
+import tkinter as tk
+from pathlib import Path
+
+import pystray
+from PIL import Image, ImageDraw
+
+from . import hotkeys, voice, winutil, watcher as watcher_mod
+
+ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = ROOT / "config.json"
+LOG_PATH = ROOT / "jarvis.log"
+
+DEFAULTS = {
+    "voice_en": "en-GB-RyanNeural",
+    "voice_zh": "zh-CN-YunyangNeural",
+    "rate": "-4%",
+    "greeting": True,
+    "lang": "zh",
+    "remind_after": 300,
+    "stop_after": 600,
+    "countdown": 30,
+    "snooze": 900,
+    "speak_reminder": True,
+    "auto_stop": True,
+    "monitor": True,
+    "bar_position": "bottomLeft",
+    "voice_control": True,
+    "voice_followup": 10,
+    "mic_device": None,
+}
+
+L = {
+    "zh": {
+        "title": "Skydive 还在聆听",
+        "idle": "已经 {t} 没有动静了。静默聆听同样计入用量。",
+        "countdown": "已经 {t} 没有动静了。如果不需要我留着，{s} 秒后我会停止 Skydive。",
+        "stop_btn": "停止 Skydive",
+        "keep_btn": "继续聆听",
+        "spoken_reminder": "Skydive 还在听，先生。",
+        "keep_spoken": "好，我再多听 {m} 分钟。",
+        "stopped_spoken": "已停止 Skydive，先生。",
+        "stop_failed": "我没能停止 Skydive，先生。",
+        "notify_stopped": "已停止 Skydive",
+        "notify_stopped_body": "你离开了一会儿，已自动停止聆听。",
+        "stopped_title": "Skydive 已停止",
+        "stopped_detail": "聆听已经结束。需要时再启动就好。",
+        "failed_title": "Skydive 可能还在聆听",
+        "failed_detail": "我没能确认已经停止（{r}）。可以直接在 Skydive 上点停止。",
+        "ok_btn": "好",
+    },
+    "en": {
+        "title": "Skydive is still listening",
+        "idle": "No activity for {t}. Listening time counts toward your usage, even in silence.",
+        "countdown": "No activity for {t}. I'll stop Skydive in {s} s unless you'd rather I didn't.",
+        "stop_btn": "Stop Skydive",
+        "keep_btn": "Keep listening",
+        "spoken_reminder": "Skydive is still listening, sir.",
+        "keep_spoken": "Very good, sir. I'll keep listening for {m} more minutes.",
+        "stopped_spoken": "Skydive has been stopped, sir.",
+        "stop_failed": "I couldn't stop Skydive, sir.",
+        "notify_stopped": "Skydive stopped",
+        "notify_stopped_body": "Auto-stopped after you walked away.",
+        "stopped_title": "Skydive stopped",
+        "stopped_detail": "Listening has ended. Start it again whenever you need it.",
+        "failed_title": "Skydive may still be listening",
+        "failed_detail": "I couldn't confirm the stop ({r}).",
+        "ok_btn": "OK",
+    },
+}
+
+ACCENT = "#00d4ff"
+BG = "#070c12"
+FG = "#dff6ff"
+DIM = "#8fb4c4"
+
+logging.basicConfig(filename=str(LOG_PATH), level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s", encoding="utf-8")
+
+
+def log(msg):
+    logging.info(msg)
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        log(f"config save failed: {exc}")
+
+
+def enable_dpi_awareness():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def greeting_for(hour, lang):
+    if lang == "en":
+        part = "Good morning" if 5 <= hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
+        return f"{part}, sir."
+    part = "早上好" if 5 <= hour < 12 else "下午好" if hour < 18 else "晚上好"
+    return f"{part}，先生。"
+
+
+def greeting_for_now(lang):
+    return greeting_for(datetime.datetime.now().hour, lang)
+
+
+def all_greetings():
+    """Every greeting the app can say, so all of them can be pre-rendered."""
+    return [greeting_for(h, lang) for h in (9, 14, 21) for lang in ("zh", "en")]
+
+
+def idle_text(idle, lang):
+    minutes = int(idle // 60)
+    if minutes >= 1:
+        return f"{minutes} 分钟" if lang == "zh" else f"{minutes} min"
+    return f"{int(idle)} 秒" if lang == "zh" else f"{int(idle)} s"
+
+
+def stop_skydive(mic_active):
+    """Guarded stop: must be frontmost before any Esc is sent. Returns a result tag."""
+    pids = winutil.find_pids("skydive.exe")
+    prev = winutil.get_foreground()
+    target = None
+    owner = None
+    for pid in pids:
+        wins = winutil.visible_windows(pid)
+        if wins:
+            target, owner = wins[0][0], pid
+            break
+    if target is None:
+        # fallback: any visible window whose class/title mentions Skydive
+        found = []
+
+        def is_skydive_owner(owner_pid):
+            if owner_pid == winutil.k32.GetCurrentProcessId():
+                return False
+            img = winutil.process_image(owner_pid).lower()
+            return ("skydive" in img) or ("\\windowsapps\\openai." in img) or ("\\openai\\" in img)
+
+        def cb(hwnd, _):
+            try:
+                if not winutil.user32.IsWindowVisible(hwnd):
+                    return True
+                cls = ctypes.create_unicode_buffer(128)
+                title = ctypes.create_unicode_buffer(256)
+                winutil.user32.GetClassNameW(hwnd, cls, 128)
+                winutil.user32.GetWindowTextW(hwnd, title, 256)
+                if "skydive" not in (cls.value + " " + title.value).lower():
+                    return True
+                owner_pid = winutil.window_pid(hwnd)
+                if is_skydive_owner(owner_pid):
+                    found.append((hwnd, owner_pid))
+            except Exception:
+                pass
+            return True
+
+        winutil.user32.EnumWindows(winutil.EnumWindowsProc(cb), 0)
+        if found:
+            target, owner = found[0]
+    if target is None:
+        return "no_window"
+    log(f"stop: target hwnd={target} pid={owner} pids={pids}")
+
+    winutil.force_foreground(target)
+    t0 = time.time()
+    while time.time() - t0 < 1.0 and winutil.window_pid(winutil.get_foreground()) != owner:
+        time.sleep(0.05)
+    if winutil.window_pid(winutil.get_foreground()) != owner:
+        return "focus_refused"
+
+    winutil.send_esc()
+    time.sleep(0.25)
+    if winutil.window_pid(winutil.get_foreground()) != owner:
+        return "focus_moved"
+    winutil.send_esc()
+
+    result = "still_listening"
+    for _ in range(12):  # up to ~3 s for the mic capture to end
+        time.sleep(0.25)
+        if not mic_active():
+            result = "stopped"
+            break
+    if prev and winutil.window_pid(prev) not in (owner, winutil.k32.GetCurrentProcessId()):
+        winutil.force_foreground(prev)
+    return result
+
+
+class JarvisApp:
+    def __init__(self, args):
+        self.cfg = load_config()
+        self.args = args
+        self.run = dict(self.cfg)
+        for key in ("remind_after", "stop_after", "countdown", "snooze"):
+            val = getattr(args, key, None)
+            if val is not None:
+                self.run[key] = val
+        if args.no_auto_stop:
+            self.run["auto_stop"] = False
+        if args.no_speak:
+            self.run["speak_reminder"] = False
+        if args.no_greet:
+            self.run["greeting"] = False
+        if args.no_monitor:
+            self.run["monitor"] = False
+        if getattr(args, "no_voice", False):
+            self.run["voice_control"] = False
+        self.run["stop_after"] = max(self.run["stop_after"], self.run["remind_after"])
+
+        self.q = queue.Queue()
+        self.ui = None
+        self.tray = None
+        self.mutex = None
+
+        # observation state
+        self.listening = False
+        self.was_running = None
+        self.greeted_this_start = False
+
+        # reminder episode state
+        self.episode_start = None
+        self.spoke_this_episode = False
+        self.snoozed_until = 0.0
+        self.countdown_start = None
+        self.attempted_stop = False
+        self.active_since = None
+        self.reminder_shown = False
+        self.result_until = 0.0  # keep a stop result on screen until then
+
+        # voice control (microphone -> Vosk -> Hermes)
+        self.thinking = False
+        self.listener = None
+        self._followup_after_speech = False
+        self._voice_prompt_file = ROOT / "voice_prompt.txt"
+
+        self.speaker = voice.Speaker(
+            voice_en=self.cfg["voice_en"], voice_zh=self.cfg["voice_zh"],
+            rate=self.cfg["rate"],
+            on_state=lambda speaking, waiting: self.q.put(("state", speaking, waiting)),
+            log=log)
+
+        self.watcher = watcher_mod.Watcher(
+            on_tick=lambda listening, idle, running: self.q.put(("tick", listening, idle, running)),
+            log=log)
+
+        self.hotkeys = hotkeys.HotkeyThread(
+            {1: (hotkeys.MOD_CONTROL | hotkeys.MOD_ALT, hotkeys.VK["J"]),
+             2: (hotkeys.MOD_CONTROL | hotkeys.MOD_ALT, hotkeys.VK["."])},
+            dispatch=self._on_hotkey)
+
+    # --- helpers ----------------------------------------------------------
+    def t(self, key, **kw):
+        lang = self.run.get("lang", "zh")
+        line = L.get(lang, L["zh"]).get(key, key)
+        return line.format(**kw) if kw else line
+
+    def _on_hotkey(self, hid):
+        self.q.put(("open_bar",) if hid == 1 else ("stop_speak",))
+
+    def run_generic(self):
+        enable_dpi_awareness()
+        self.ui = JarvisUI(self)
+        self.hotkeys.start()
+        self.watcher.start()
+        self._start_tray()
+        self.speaker.prewarm(all_greetings())
+        if self.run.get("voice_control"):
+            self._start_listener()
+        self.ui.root.after(60, self._pump)
+        if getattr(self.args, "simulate_voice", None):
+            self.ui.root.after(2500, lambda: self.q.put(("voice_command", self.args.simulate_voice)))
+        if self.args.speak_now:
+            self.ui.root.after(500, lambda: self.speak(self.args.speak_now))
+        self.ui.root.mainloop()
+
+    # --- voice control: microphone -> Vosk -> Hermes ----------------------
+    def _start_listener(self):
+        if self.listener is not None:
+            return
+        try:
+            from . import listener as listener_mod
+        except Exception as exc:
+            log(f"voice control: listener unavailable: {exc}")
+            return
+        model_dir = listener_mod.select_model_dir(ROOT / "models")
+        if not model_dir:
+            log("voice control: no Vosk model under models/")
+            return
+        self.listener = listener_mod.Listener(
+            model_dir, self.cfg.get("wake_words") or ["贾维斯", "小贾", "jarvis"],
+            on_wake=lambda: self.q.put(("voice_wake",)),
+            on_command=lambda text: self.q.put(("voice_command", text)),
+            on_timeout=lambda: self.q.put(("voice_timeout",)),
+            is_muted=lambda: self.speaker.speaking or self.thinking,
+            device_index=self.cfg.get("mic_device"),
+            log=log)
+        self.listener.start()
+
+    def _stop_listener(self):
+        if self.listener is not None:
+            self.listener.stop()
+            self.listener = None
+
+    def _ask_hermes(self, text):
+        """Run one headless Hermes turn for a spoken command and return its reply."""
+        exe = (shutil.which("hermes")
+               or str(Path.home() / "AppData/Local/hermes/bin/hermes.exe"))
+        prompt = self._voice_prompt(text)
+        t0 = time.time()
+        out = ""
+        try:
+            r = subprocess.run([exe, "-z", prompt], capture_output=True, timeout=240,
+                               cwd=str(Path.home()), stdin=subprocess.DEVNULL,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            out = r.stdout.decode("utf-8", "replace").strip()
+            if not out and r.returncode:
+                log(f"hermes rc={r.returncode} err={r.stderr.decode('utf-8', 'replace')[-200:]}")
+        except subprocess.TimeoutExpired:
+            log("hermes timed out")
+            out = ""
+        except Exception as exc:
+            log(f"hermes failed: {exc}")
+        log(f"voice reply in {time.time() - t0:.1f}s: {out[:160]!r}")
+        self.q.put(("voice_reply", out))
+
+    def _voice_prompt(self, text):
+        lang = self.run.get("lang", "zh")
+        template = None
+        try:
+            template = self._voice_prompt_file.read_text(encoding="utf-8")
+        except Exception:
+            pass
+        if template:
+            return template.replace("{{COMMAND}}", text)
+        if lang == "en":
+            return (
+                "You are the user's AI butler on a Windows PC, called Jarvis. Speak calmly, briefly, "
+                "address the user as 'sir'. The instruction below comes from speech recognition and may "
+                "contain homophone errors; infer the intended meaning. If it asks you to operate the "
+                "computer (open/close apps, volume, files, web, settings, reminders, text), do it with "
+                "your tools now, don't just describe it. Then report the outcome in one or two short "
+                "spoken sentences of plain English: no markdown, no lists, no emoji.\n\n"
+                f"The user said: {text}"
+            )
+        return (
+            "你是用户 Windows 电脑上的 AI 管家，叫“贾维斯”（Jarvis）。说话沉稳简短，称呼用户“先生”。\n"
+            "下面这条指令来自语音识别，可能有同音错字，请按最合理的意图理解，不要反问错字：\n"
+            "- 开头的“贾维斯”常被听成“假为师”“家里”“瓦雷斯”“加维斯”等，遇到这种看不懂的开头词直接忽略，把后面的内容当作真正的指令。\n"
+            "- 其余同音字按上下文纠正（例如“精彩极点”多半是“现在几点”）。\n"
+            "如果指令要求操作电脑（打开或关闭应用、调音量、查文件、上网搜索、改设置、写东西、设提醒等），"
+            "直接用你的工具现在就去完成，不要只描述步骤，做完再回答。\n"
+            "如果指令只是聊天或提问，就简短回答；实在听不懂才简短反问一句。\n"
+            "完成后用一到两句中文口语回报结果；不要 Markdown、不要列表、不要表情符号，因为回答会被朗读出来。\n\n"
+            f"用户说：{text}"
+        )
+
+    def _voice_command(self, text):
+        clean = re.sub(r"[\s，,。.!?！？]+", "", text)
+        if clean in ("安静", "别说了", "停止", "闭嘴", "停", "不要说了", "安静点") or clean.lower() in ("stop", "quiet"):
+            log("voice: stop speaking")
+            self.speaker.stop()
+            return
+        if self.thinking:
+            log(f"voice: busy, ignoring {text!r}")
+            return
+        self.thinking = True
+        self._followup_after_speech = False
+        if self.listener:
+            self.listener.cancel_window()
+        log(f"voice: asking Hermes: {text!r}")
+        self.ui.set_thinking(True)
+        threading.Thread(target=self._ask_hermes, args=(text,), daemon=True,
+                         name="jarvis-hermes").start()
+
+    def _voice_reply(self, out):
+        self.thinking = False
+        self.ui.set_thinking(False)
+        if not out:
+            reply = "抱歉，先生，我没能处理好这件事。" if self.run.get("lang") == "zh" else \
+                "I'm sorry, sir. I couldn't complete that."
+        else:
+            reply = out
+        self.speak(reply)
+        self._followup_after_speech = True
+
+    # --- event pump -------------------------------------------------------
+    def _pump(self):
+        try:
+            while True:
+                try:
+                    msg = self.q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._handle(msg)
+                except Exception:
+                    log("handler error: " + traceback.format_exc())
+        finally:
+            self.ui.root.after(60, self._pump)
+
+    def _handle(self, msg):
+        kind = msg[0]
+        if kind == "open_bar":
+            self.ui.show_bar()
+        elif kind == "stop_speak":
+            log("stop speaking (hotkey/tray)")
+            self.speaker.stop()
+        elif kind == "state":
+            self.ui.set_badge(msg[1], msg[2])
+            if not msg[1] and self._followup_after_speech and self.listener:
+                self._followup_after_speech = False
+                self.listener.command_window(self.cfg.get("voice_followup", 10))
+                log("voice: follow-up window open")
+        elif kind == "voice_wake":
+            line = "在，先生。" if self.run.get("lang") == "zh" else "Yes, sir?"
+            self._followup_after_speech = True
+            self.speak(line)
+        elif kind == "voice_command":
+            self._voice_command(msg[1])
+        elif kind == "voice_reply":
+            self._voice_reply(msg[1])
+        elif kind == "voice_timeout":
+            log("voice: command window closed")
+        elif kind == "tick":
+            self._on_tick(msg[1], msg[2], msg[3])
+        elif kind == "speak":
+            self.speak(msg[1])
+        elif kind == "replay":
+            self.speaker.replay()
+        elif kind == "set_voice":
+            field, name = msg[1], msg[2]
+            self.cfg[field] = name
+            if field == "voice_en":
+                self.speaker.voice_en = name
+            else:
+                self.speaker.voice_zh = name
+            save_config(self.cfg)
+            self.tray_update()
+        elif kind == "toggle":
+            self.toggle(msg[1])
+        elif kind == "toggle_monitor":
+            self.set_monitor(self.watcher_paused())
+        elif kind == "toggle_lang":
+            self.set_lang("en" if self.run.get("lang", "zh") == "zh" else "zh")
+        elif kind == "set_bar_position":
+            self.cfg["bar_position"] = msg[1]
+            self.run["bar_position"] = msg[1]
+            save_config(self.cfg)
+            self.tray_update()
+        elif kind == "snooze":
+            self._keep_listening()
+        elif kind == "stop_now":
+            self._do_stop(auto=False)
+        elif kind == "stop_result":
+            self._on_stop_result(msg[1])
+        elif kind == "quit":
+            self.quit()
+
+    def watcher_paused(self):
+        return not self.run.get("monitor", True)
+
+    # --- observation tick (ports Jarvis.swift tick()) ---------------------
+    def _on_tick(self, listening, idle, running):
+        now = time.monotonic()
+
+        # greeting: once per Skydive start, while its helper process is still connecting
+        if self.was_running is None:
+            self.was_running = running
+            if running:
+                self.greeted_this_start = True
+        elif running and not self.was_running:
+            self.greeted_this_start = False
+        if not running:
+            self.greeted_this_start = False
+        self.was_running = running
+        if running and not self.greeted_this_start and self.run["greeting"]:
+            self.greeted_this_start = True
+            line = greeting_for_now(self.run.get("lang", "zh"))
+            log(f"greeting: {line}")
+            self.speak(line)
+
+        if not self.run.get("monitor", True):
+            self._reset_episode("monitor paused")
+            if self.listening:
+                self.listening = False
+                self.tray_update()
+            return
+
+        if listening != self.listening:
+            self.listening = listening
+            log(f"listening={listening} skydive_running={running}")
+            self.tray_update()
+            if not listening:
+                self._reset_episode("stopped listening")
+        if not listening:
+            return
+        if now < self.result_until:
+            return  # a stop result is showing
+
+        if now < self.snoozed_until:
+            self._reset_episode("snoozed")
+            return
+
+        user_active = idle < self.run["remind_after"]
+        showing = self.episode_start is not None
+        if not showing:
+            if user_active:
+                return
+            self.episode_start = now
+            self.spoke_this_episode = False
+            self.active_since = None
+            log(f"reminder shown idle={int(idle)}s")
+        elif user_active:
+            # Keep the reminder so it can be acted on; fade after a stretch of ignoring it.
+            if self.countdown_start is not None:
+                self.countdown_start = None
+                log("auto-stop countdown cancelled: user active")
+            if self.active_since is None:
+                self.active_since = now
+            if now - self.active_since >= self.active_grace:
+                log(f"reminder faded: user active {self.active_grace:.0f}s")
+                self._reset_episode("user active")
+                return
+        else:
+            self.active_since = None
+
+        idle_s = idle_text(idle, self.run.get("lang", "zh"))
+        detail = self.t("idle", t=idle_s)
+        user_away = idle >= self.run["stop_after"]
+        if (self.run["auto_stop"] and not self.attempted_stop and user_away
+                and idle >= self.run["stop_after"]):
+            if self.countdown_start is None:
+                self.countdown_start = now
+                log("auto-stop countdown started")
+            remaining = max(0.0, self.run["countdown"] - (now - self.countdown_start))
+            detail = self.t("countdown", t=idle_s, s=int(round(remaining)))
+            if remaining <= 0:
+                self._do_stop(auto=True)
+        elif self.countdown_start is not None:
+            self.countdown_start = None
+            log("auto-stop countdown cancelled")
+
+        self.ui.show_reminder(self.t("title"), detail,
+                              self.t("stop_btn"), self.t("keep_btn"))
+        self.reminder_shown = True
+
+        if self.run["speak_reminder"] and not self.spoke_this_episode:
+            self.spoke_this_episode = True
+            self.speak(self.t("spoken_reminder"))
+
+    active_grace = 30.0  # seconds of user activity before an ignored reminder fades
+
+    def _reset_episode(self, reason=""):
+        if self.episode_start is not None and reason:
+            log(f"reminder closed: {reason}")
+        self.episode_start = None
+        self.countdown_start = None
+        self.active_since = None
+        self.attempted_stop = False
+        self.spoke_this_episode = False
+        if self.reminder_shown and time.monotonic() >= self.result_until:
+            self.reminder_shown = False
+            try:
+                self.ui.hide_reminder()
+            except Exception:
+                pass
+
+    # --- stop / snooze ----------------------------------------------------
+    def _do_stop(self, auto=False):
+        if self.attempted_stop:
+            return
+        self.attempted_stop = True
+        self.countdown_start = None
+        log(f"stop requested ({'auto' if auto else 'manual'})")
+        self.reminder_shown = False
+        try:
+            self.ui.hide_reminder()
+        except Exception:
+            pass
+        threading.Thread(
+            target=lambda: self.q.put(("stop_result", stop_skydive(watcher_mod.skydive_mic_active))),
+            daemon=True, name="jarvis-stop").start()
+
+    def _on_stop_result(self, result):
+        log(f"stop result: {result}")
+        ok = result == "stopped"
+        if ok:
+            self.speak(self.t("stopped_spoken"))
+            self.ui.show_reminder(self.t("stopped_title"), self.t("stopped_detail"), "", self.t("ok_btn"))
+        else:
+            title = self.t("failed_title")
+            detail = self.t("failed_detail", r=result)
+            self.speak(self.t("stop_failed"))
+            self.ui.show_reminder(title, detail, "", self.t("ok_btn"))
+        self.episode_start = None
+        self.active_since = None
+        self.countdown_start = None
+        self.reminder_shown = True
+        self.result_until = time.monotonic() + 6
+        self.ui.root.after(6000, self._dismiss_result)
+        if ok:
+            try:
+                self.tray.notify(self.t("notify_stopped_body"), self.t("notify_stopped"))
+            except Exception:
+                pass
+
+    def _dismiss_result(self):
+        if time.monotonic() >= self.result_until - 0.05:
+            self.reminder_shown = False
+            try:
+                self.ui.hide_reminder()
+            except Exception:
+                pass
+
+    def _keep_listening(self):
+        if time.monotonic() < self.result_until:
+            # a stop result is showing: the button just dismisses it
+            self.result_until = time.monotonic()
+            self._dismiss_result()
+            return
+        self.snoozed_until = time.monotonic() + self.run["snooze"]
+        log(f"kept listening; snoozed {self.run['snooze']}s")
+        self.speak(self.t("keep_spoken", m=int(self.run["snooze"] // 60)))
+        self._reset_episode("keep listening")
+
+    # --- settings ---------------------------------------------------------
+    def speak(self, text):
+        self.speaker.say(text)
+
+    def set_monitor(self, on):
+        self.run["monitor"] = bool(on)
+        self.cfg["monitor"] = bool(on)
+        save_config(self.cfg)
+        self.tray_update()
+
+    def set_lang(self, lang):
+        self.run["lang"] = lang
+        self.cfg["lang"] = lang
+        save_config(self.cfg)
+        self.speak(greeting_for_now(lang))
+        self.tray_update()
+
+    def toggle(self, key):
+        new = not self.run.get(key, DEFAULTS[key])
+        self.run[key] = new
+        self.cfg[key] = new
+        save_config(self.cfg)
+        if key == "voice_control":
+            if new:
+                self._start_listener()
+            else:
+                self._stop_listener()
+        self.tray_update()
+
+    def quit(self):
+        try:
+            self.watcher.stop()
+            self.hotkeys.stop()
+            if self.tray:
+                self.tray.stop()
+        finally:
+            log("quit")
+            self.ui.root.destroy()
+
+    # --- tray -------------------------------------------------------------
+    def _start_tray(self):
+        self.tray = pystray.Icon("jarvis-skydive", self._icon_image(), "Jarvis · Skydive",
+                                 self._tray_menu())
+        self.tray.run_detached()
+
+    def tray_update(self):
+        try:
+            self.tray.update_menu()
+        except Exception:
+            pass
+
+    def _tray_menu(self):
+        def voice_items(field, table):
+            for label, vname in table.items():
+                yield pystray.MenuItem(
+                    label,
+                    lambda icon, item, f=field, v=vname: self.q.put(("set_voice", f, v)),
+                    checked=lambda item, f=field, v=vname: self.cfg[f] == v, radio=True)
+
+        def positions():
+            for label, pid in (("Bottom Left", "bottomLeft"), ("Bottom Right", "bottomRight"),
+                               ("Top Center", "topCenter")):
+                yield pystray.MenuItem(
+                    label,
+                    lambda icon, item, p=pid: self.q.put(("set_bar_position", p)),
+                    checked=lambda item, p=pid: self.run.get("bar_position") == p, radio=True)
+
+        return pystray.Menu(
+            pystray.MenuItem("Speak text…  (Ctrl+Alt+J)",
+                             lambda: self.q.put(("open_bar",)), default=True),
+            pystray.MenuItem("Stop speaking  (Ctrl+Alt+.)",
+                             lambda: self.q.put(("stop_speak",))),
+            pystray.MenuItem("Replay last line", lambda: self.q.put(("replay",))),
+            pystray.MenuItem("Speak Bar Position", pystray.Menu(positions)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(lambda item: "语音控制 “贾维斯”（麦克风）",
+                             lambda: self.q.put(("toggle", "voice_control")),
+                             checked=lambda item: self.run.get("voice_control", True)),
+            pystray.MenuItem("English voice", pystray.Menu(voice_items("voice_en", voice.VOICES_EN))),
+            pystray.MenuItem("中文声音", pystray.Menu(voice_items("voice_zh", voice.VOICES_ZH))),
+            pystray.MenuItem(lambda item: f"Jarvis 语言: {'中文' if self.run.get('lang') == 'zh' else 'English'}",
+                             lambda: self.q.put(("toggle_lang",))),
+            pystray.MenuItem("Greeting when Skydive starts",
+                             lambda: self.q.put(("toggle", "greeting")),
+                             checked=lambda item: self.run["greeting"]),
+            pystray.MenuItem("Watch for idle Skydive",
+                             lambda: self.q.put(("toggle_monitor",)),
+                             checked=lambda item: self.run.get("monitor", True)),
+            pystray.MenuItem("Auto-stop when I walk away",
+                             lambda: self.q.put(("toggle", "auto_stop")),
+                             checked=lambda item: self.run["auto_stop"]),
+            pystray.MenuItem("Speak the reminder",
+                             lambda: self.q.put(("toggle", "speak_reminder")),
+                             checked=lambda item: self.run["speak_reminder"]),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit Jarvis", lambda: self.q.put(("quit",))),
+        )
+
+    @staticmethod
+    def _icon_image(size=64):
+        img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse((3, 3, size - 3, size - 3), fill=(7, 12, 18, 255), outline=(0, 212, 255, 255), width=3)
+        d.ellipse((16, 16, size - 16, size - 16), outline=(0, 212, 255, 255), width=2)
+        d.ellipse((26, 26, size - 26, size - 26), fill=(0, 212, 255, 255))
+        return img
+
+
+class JarvisUI:
+    """Tk thread: speak bar, 'JARVIS SPEAKING' badge and reminder panel."""
+
+    BAR_W, BAR_H = 620, 56
+    REM_W, REM_H = 430, 132
+
+    def __init__(self, app):
+        self.app = app
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.root.title("Jarvis · Skydive")
+
+        self.work = self._work_area()
+        self._prev = None
+        self._bar_hwnd = None
+        self._idle_job = None
+        self._watch_job = None
+        self._badge_key = None
+        log(f"work area {self.work}")
+
+        # --- speak bar ------------------------------------------------------
+        self.bar = tk.Toplevel(self.root)
+        self.bar.overrideredirect(True)
+        self.bar.attributes("-topmost", True)
+        self.bar.configure(bg=ACCENT)
+        self.bar.withdraw()
+        inner = tk.Frame(self.bar, bg=BG)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        tk.Label(inner, text="JARVIS", bg=BG, fg=ACCENT,
+                 font=("Segoe UI", 12, "bold")).pack(side="left", padx=(16, 10))
+        self.entry = tk.Entry(inner, bg=BG, fg=FG, insertbackground=ACCENT,
+                              relief="flat", font=("Segoe UI", 13),
+                              highlightthickness=0, bd=0)
+        self.entry.pack(side="left", fill="both", expand=True, padx=(0, 14))
+        self.entry.bind("<Return>", self._submit)
+        self.entry.bind("<Escape>", lambda e: self.hide_bar(restore=True))
+        self.entry.bind("<KeyRelease>", lambda e: self._arm_idle())
+
+        # --- speaking badge -------------------------------------------------
+        self.badge = tk.Toplevel(self.root)
+        self.badge.overrideredirect(True)
+        self.badge.attributes("-topmost", True)
+        self.badge.configure(bg=ACCENT)
+        self.badge.withdraw()
+        binner = tk.Frame(self.badge, bg=BG)
+        binner.pack(fill="both", expand=True, padx=1, pady=1)
+        self.badge_label = tk.Label(binner, text="●  JARVIS SPEAKING", bg=BG, fg=ACCENT,
+                                    font=("Segoe UI", 10, "bold"), padx=14, pady=6)
+        self.badge_label.pack()
+        self.badge_label.bind("<Button-1>", lambda e: self.app.speaker.stop())
+
+        # --- reminder panel -------------------------------------------------
+        self.reminder = tk.Toplevel(self.root)
+        self.reminder.overrideredirect(True)
+        self.reminder.attributes("-topmost", True)
+        self.reminder.configure(bg=ACCENT)
+        self.reminder.withdraw()
+        rinner = tk.Frame(self.reminder, bg=BG)
+        rinner.pack(fill="both", expand=True, padx=1, pady=1)
+        rtop = tk.Frame(rinner, bg=BG)
+        rtop.pack(fill="x", padx=16, pady=(12, 2))
+        tk.Label(rtop, text="◉", bg=BG, fg=ACCENT, font=("Segoe UI", 13)).pack(side="left")
+        self.rem_title = tk.Label(rtop, text="", bg=BG, fg=FG, anchor="w",
+                                  font=("Segoe UI", 12, "bold"))
+        self.rem_title.pack(side="left", padx=(8, 0))
+        self.rem_detail = tk.Label(rinner, text="", bg=BG, fg=DIM, justify="left",
+                                   wraplength=396, font=("Segoe UI", 10))
+        self.rem_detail.pack(fill="x", padx=16, pady=(0, 8))
+        rbtns = tk.Frame(rinner, bg=BG)
+        rbtns.pack(fill="x", padx=16, pady=(0, 12))
+        self.rem_secondary = tk.Label(rbtns, text="", bg="#12202c", fg=FG, padx=14, pady=6,
+                                      cursor="hand2", font=("Segoe UI", 10))
+        self.rem_secondary.pack(side="right", padx=(8, 0))
+        self.rem_primary = tk.Label(rbtns, text="", bg=ACCENT, fg="#06121a", padx=14, pady=6,
+                                    cursor="hand2", font=("Segoe UI", 10, "bold"))
+        self.rem_primary.pack(side="right")
+        self.rem_primary.bind("<Button-1>", lambda e: self.app.q.put(("stop_now",)))
+        self.rem_secondary.bind("<Button-1>", lambda e: self.app.q.put(("snooze",)))
+
+    # --- geometry ---------------------------------------------------------
+    def _work_area(self):
+        from ctypes import wintypes
+        rect = wintypes.RECT()
+        ok = ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
+        if not ok or rect.right <= rect.left:
+            return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        return rect.left, rect.top, rect.right, rect.bottom
+
+    def _place_bar(self, win, w, h, above=False):
+        l, t, r, b = self.work
+        pos = self.app.run.get("bar_position", "bottomLeft")
+        if pos == "bottomRight":
+            x, y = r - w - 24, b - h - 24
+        elif pos == "topCenter":
+            x, y = (l + r - w) // 2, t + 16
+        else:
+            x, y = l + 24, b - h - 24
+        if above:
+            y -= 48
+        win.geometry(f"{w}x{h}+{x}+{y}")
+
+    # --- speak bar --------------------------------------------------------
+    def show_bar(self):
+        if self._bar_hwnd and self.bar.state() == "normal" and \
+                winutil.get_foreground() == self._bar_hwnd:
+            return
+        self._prev = winutil.get_foreground()
+        self._place_bar(self.bar, self.BAR_W, self.BAR_H)
+        self.bar.deiconify()
+        self.bar.lift()
+        self.bar.update_idletasks()
+        self._bar_hwnd = winutil.root_hwnd(self.bar.winfo_id())
+        winutil.force_foreground(self._bar_hwnd)
+        self.entry.delete(0, "end")
+        self.entry.focus_force()
+        self._arm_idle()
+        self._watch_job = self.root.after(700, self._watch_bar)
+        log(f"speak bar opened (hwnd {self._bar_hwnd})")
+
+    def _watch_bar(self):
+        """The bar is only useful while it has focus: if focus moved, close it."""
+        if self.bar.state() != "normal":
+            return
+        fg = winutil.get_foreground()
+        if self._bar_hwnd and fg != self._bar_hwnd:
+            log(f"speak bar lost focus (fg {fg} != {self._bar_hwnd}); closing")
+            self.hide_bar(restore=False)
+            return
+        self._watch_job = self.root.after(700, self._watch_bar)
+
+    def _arm_idle(self):
+        if self._idle_job:
+            try:
+                self.root.after_cancel(self._idle_job)
+            except Exception:
+                pass
+        self._idle_job = self.root.after(20000, self._idle_check)
+
+    def _idle_check(self):
+        self._idle_job = None
+        if self.bar.state() != "normal":
+            return
+        if not self.entry.get():
+            log("speak bar closed: nothing typed for 20 s")
+            self.hide_bar(restore=True)
+        else:
+            self._arm_idle()
+
+    def hide_bar(self, restore=False):
+        if self._idle_job:
+            try:
+                self.root.after_cancel(self._idle_job)
+            except Exception:
+                pass
+            self._idle_job = None
+        if self._watch_job:
+            try:
+                self.root.after_cancel(self._watch_job)
+            except Exception:
+                pass
+            self._watch_job = None
+        self.bar.withdraw()
+        if restore and self._prev and winutil.window_pid(self._prev):
+            winutil.force_foreground(self._prev)
+        self._prev = None
+
+    def _submit(self, _event=None):
+        text = self.entry.get().strip()
+        prev = self._prev
+        self.entry.delete(0, "end")
+        self.hide_bar()
+        self._prev = None
+        if prev and winutil.window_pid(prev):
+            winutil.force_foreground(prev)
+        if text:
+            log(f"speak bar: {len(text)} chars")
+            self.app.speak(text)
+
+    # --- badge ------------------------------------------------------------
+    def set_badge(self, speaking, waiting):
+        if not speaking or self.app.run.get("bar_position") == "hidden":
+            if self._badge_key is not None and self._badge_key != ("thinking",):
+                self._badge_key = None
+                self.badge.withdraw()
+            return
+        key = (waiting > 0, waiting)
+        if key != self._badge_key:
+            self._badge_key = key
+            label = "●  JARVIS SPEAKING" + (f"  (+{waiting})" if waiting > 0 else "")
+            log(f"badge: {label}")
+            self._show_badge(label)
+
+    # --- thinking badge (voice command being processed) -------------------
+    def set_thinking(self, on):
+        if on:
+            self._badge_key = ("thinking",)
+            label = "◆  正在处理，先生…" if self.app.run.get("lang", "zh") == "zh" \
+                else "◆  Working on it, sir…"
+            log("badge: thinking")
+            self._show_badge(label)
+        elif self._badge_key == ("thinking",):
+            self._badge_key = None
+            self.badge.withdraw()
+
+    def _show_badge(self, label):
+        self.badge_label.configure(text=label)
+        self.badge.update_idletasks()
+        w = max(180, self.badge_label.winfo_reqwidth() + 4)
+        h = self.badge_label.winfo_reqheight() + 4
+        self._place_bar(self.badge, w, h, above=True)
+        self.badge.deiconify()
+        self.badge.lift()
+
+    # --- reminder ---------------------------------------------------------
+    def show_reminder(self, title, detail, primary, secondary):
+        if self.rem_title.cget("text") != title:
+            self.rem_title.configure(text=title)
+        if self.rem_detail.cget("text") != detail:
+            self.rem_detail.configure(text=detail)
+        if self.rem_primary.cget("text") != primary:
+            self.rem_primary.configure(text=primary)
+        if primary:
+            if not self.rem_primary.winfo_ismapped():
+                self.rem_primary.pack(side="right")
+        else:
+            self.rem_primary.pack_forget()
+        if self.rem_secondary.cget("text") != secondary:
+            self.rem_secondary.configure(text=secondary)
+        if self.reminder.state() != "normal":
+            l, t, r, b = self.work
+            self.reminder.geometry(f"{self.REM_W}x{self.REM_H}+{r - self.REM_W - 24}+{t + 24}")
+            self.reminder.deiconify()
+        self.reminder.lift()
+
+    def hide_reminder(self):
+        self.reminder.withdraw()
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="jarvis")
+    p.add_argument("--speak", metavar="TEXT", dest="speak_now", help="say TEXT once the app is up")
+    p.add_argument("--speak-and-exit", metavar="TEXT", dest="speak_exit",
+                   help="speak TEXT without starting the HUD, then exit (probe)")
+    p.add_argument("--remind-after", type=float, default=None)
+    p.add_argument("--stop-after", type=float, default=None)
+    p.add_argument("--countdown", type=float, default=None)
+    p.add_argument("--snooze", type=float, default=None)
+    p.add_argument("--no-auto-stop", action="store_true")
+    p.add_argument("--no-speak", action="store_true")
+    p.add_argument("--no-greet", action="store_true")
+    p.add_argument("--no-monitor", action="store_true")
+    p.add_argument("--simulate", action="store_true",
+                   help="pretend Skydive is listening (UI test of the reminder flow)")
+    p.add_argument("--simulate-away", action="store_true",
+                   help="pretend the user is away (with --simulate: exercises auto-stop)")
+    p.add_argument("--no-voice", action="store_true", help="disable microphone voice control")
+    p.add_argument("--simulate-voice", metavar="TEXT", default=None,
+                   help="feed TEXT as if it were a spoken command (pipeline test)")
+    p.add_argument("--mic-device", type=int, default=None, help="force a sounddevice input index")
+    p.add_argument("--status", action="store_true", help="print detection state and exit")
+    args = p.parse_args(argv)
+
+    if args.mic_device is not None:
+        cfg = load_config()
+        cfg["mic_device"] = args.mic_device
+        save_config(cfg)
+
+    if args.simulate:
+        watcher_mod.skydive_mic_active = lambda: True
+        watcher_mod.skydive_running = lambda: False
+    if args.simulate_away:
+        winutil.idle_seconds = lambda: 3600.0
+    if args.status:
+        d = watcher_mod.detect()
+        print(f"listening={d['listening']} skydive_running={d['running']} "
+              f"idle={d['idle']:.0f}s skydive_pids={winutil.find_pids('skydive.exe')}")
+        try:
+            from . import listener as listener_mod
+            mic = listener_mod.pick_microphone(lambda m: None)
+            print("mic:", mic)
+        except Exception as exc:
+            print("mic: unavailable:", exc)
+        return 0
+    if args.speak_exit:
+        s = voice.Speaker()
+        s.say(args.speak_exit)
+        while not s._q.empty() or s.speaking:
+            time.sleep(0.1)
+        time.sleep(0.3)
+        return 0
+
+    handle = winutil.single_instance()
+    if handle is None:
+        log("another Jarvis is already running; exiting")
+        print("another Jarvis is already running")
+        return 0
+    app = JarvisApp(args)
+    app.mutex = handle
+    app.run_generic()
+    return 0

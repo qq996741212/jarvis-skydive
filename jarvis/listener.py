@@ -1,0 +1,314 @@
+"""Always-on voice control: microphone -> Vosk (local) -> wake word -> command.
+
+The microphone on this machine only yields audio through the WDM-KS (kernel
+streaming) path, so the device is auto-probed at startup instead of trusting
+the system default.
+"""
+import json
+import queue
+import re
+import threading
+import time
+
+import numpy as np
+import sounddevice as sd
+
+try:
+    from vosk import Model, KaldiRecognizer, SetLogLevel
+except Exception:  # vosk missing -> voice control simply disabled
+    Model = None
+    KaldiRecognizer = None
+
+ROOT_TARGET_RATE = 16000
+
+WAKE_RE = re.compile(
+    r"(贾|假|加|嘉|佳|家)(维|为|伟|威|微|唯|围|纬)(斯|师|思|丝|司|士|死|肆)|jarvis|javis|jarv|扎维斯|贾伟"
+)
+
+STOP_WORDS = {"安静", "别说了", "停止", "闭嘴", "停", "安静点", "不要说了", "stop", "quiet", "shutup"}
+
+
+def select_model_dir(models_root):
+    """Prefer the large Chinese model (accurate) over the small one (fallback)."""
+    from pathlib import Path
+    root = Path(models_root)
+    for name in ("vosk-model-cn-0.22", "vosk-model-small-cn-0.22"):
+        d = root / name
+        if d.exists():
+            return d
+    dirs = sorted(p for p in root.glob("vosk-model*") if p.is_dir())
+    return dirs[0] if dirs else None
+
+
+def compact(text):
+    return re.sub(r"[\s,，。.!?！？、;；:：]+", "", text or "")
+
+
+def strip_wake(text):
+    """Return the text with the wake word (and leading punctuation) removed."""
+    t = text or ""
+    m = WAKE_RE.search(compact(t))
+    if not m:
+        return t.strip(" ，,。.！!？?、")
+    # walk the original string, skipping characters that belong to the wake span
+    # (works because compact() only removed punctuation/space)
+    chars = [c for c in t if c not in " \t\r\n,，。.!?！？、;；:："]
+    suffix = "".join(chars[m.end():])
+    # rebuild with spaces removed: Vosk output is space-separated Chinese tokens
+    return suffix.strip()
+
+
+def pick_microphone(log=print, prefer_name="usb microphone"):
+    """Pick a device that actually delivers audio; prefer the USB mic on WDM-KS."""
+    try:
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception as exc:
+        log(f"[voice-in] cannot query audio devices: {exc}")
+        return None
+    cands = []
+    for idx, d in enumerate(devices):
+        if d["max_input_channels"] <= 0:
+            continue
+        api = hostapis[d["hostapi"]]["name"]
+        name = d["name"].lower()
+        score = 0
+        if "wdm-ks" in api.lower():
+            score += 10
+        if prefer_name in name:
+            score += 20
+        if "realtek" in name or "stereo" in name or "line" in name or "主声音" in name or "mapper" in name or "microsoft" in name:
+            score -= 15
+        cands.append((score, idx, api, d))
+    cands.sort(key=lambda t: -t[0])
+    for _score, idx, api, d in cands:
+        sr = int(d["default_samplerate"] or 16000)
+        n = {"c": 0}
+        done = threading.Event()
+
+        def cb(indata, frames, t, status):
+            n["c"] += 1
+            if n["c"] >= 3:
+                done.set()
+
+        try:
+            with sd.InputStream(device=idx, channels=1, samplerate=sr, dtype="int16",
+                                callback=cb, blocksize=max(256, sr // 50)):
+                done.wait(0.6)
+        except Exception:
+            continue
+        if n["c"] > 0:
+            log(f"[voice-in] microphone #{idx} {d['name']} ({api}, {sr} Hz)")
+            return {"index": idx, "name": d["name"], "api": api, "samplerate": sr}
+    log("[voice-in] no microphone delivers audio")
+    return None
+
+
+def to16k(block, sr):
+    """int16 mono block at sr -> float array resampled to 16 kHz (int16)."""
+    a = np.frombuffer(block, dtype=np.int16).astype(np.float32)
+    if sr == ROOT_TARGET_RATE:
+        return a.astype(np.int16).tobytes()
+    if sr % ROOT_TARGET_RATE == 0:
+        k = sr // ROOT_TARGET_RATE
+        a = a[: len(a) // k * k].reshape(-1, k).mean(axis=1)
+        return a.astype(np.int16).tobytes()
+    n = int(len(a) * ROOT_TARGET_RATE / sr)
+    if n <= 0:
+        return b""
+    x_old = np.arange(len(a)) / sr
+    x_new = np.arange(n) / ROOT_TARGET_RATE
+    a = np.interp(x_new, x_old, a)
+    return a.astype(np.int16).tobytes()
+
+
+class Listener(threading.Thread):
+    """Streams the microphone into Vosk and emits wake / command callbacks."""
+
+    def __init__(self, model_dir, wake_words, on_wake, on_command, on_timeout=None,
+                 is_muted=None, is_paused=None, device_index=None, log=print):
+        super().__init__(daemon=True, name="jarvis-listener")
+        self.model_dir = str(model_dir)
+        self.wake_words = wake_words or []
+        self.on_wake = on_wake
+        self.on_command = on_command
+        self.on_timeout = on_timeout or (lambda: None)
+        self.is_muted = is_muted or (lambda: False)
+        self.is_paused = is_paused or (lambda: False)
+        self.device_index = device_index
+        self.log = log
+
+        self._stop = threading.Event()
+        self._q = queue.Queue(maxsize=200)
+        self._state = "idle"            # idle | armed | command
+        self._deadline = 0.0
+        self._was_muted = False
+        self._device = None
+        self._model = None
+        self.ready = False
+
+    # --- public controls (called from other threads) ----------------------
+    def command_window(self, seconds=10.0):
+        """Treat the next utterance as a command without needing the wake word."""
+        self._state = "command"
+        self._deadline = time.monotonic() + seconds
+
+    def cancel_window(self):
+        if self._state == "command":
+            self._state = "idle"
+
+    def stop(self):
+        self._stop.set()
+
+    # --- thread -----------------------------------------------------------
+    def run(self):
+        if Model is None:
+            self.log("[voice-in] vosk is not installed; voice control off")
+            return
+        try:
+            SetLogLevel(-1)
+            self._model = Model(self.model_dir)
+        except Exception as exc:
+            self.log(f"[voice-in] cannot load model {self.model_dir}: {exc}")
+            return
+        self._device = self._resolve_device()
+        if not self._device:
+            return
+        self.ready = True
+        sr = self._device["samplerate"]
+
+        def cb(indata, frames, t, status):
+            try:
+                self._q.put_nowait(bytes(indata))
+            except queue.Full:
+                pass
+
+        try:
+            with sd.InputStream(device=self._device["index"], channels=1, samplerate=sr,
+                                dtype="int16", callback=cb, blocksize=max(256, sr // 20)):
+                self.log("[voice-in] listening")
+                rec = KaldiRecognizer(self._model, ROOT_TARGET_RATE)
+                while not self._stop.is_set():
+                    try:
+                        block = self._q.get(timeout=0.2)
+                    except queue.Empty:
+                        block = None
+                    if block is not None:
+                        self._feed(rec, to16k(block, sr))
+                    self._check_deadline()
+        except Exception as exc:
+            self.log(f"[voice-in] stream error: {exc}")
+        finally:
+            self.log("[voice-in] stopped")
+
+    def _resolve_device(self):
+        override = self.device_index
+        if override is not None:
+            try:
+                d = sd.query_devices(override)
+                return {"index": override, "name": d["name"], "api": "",
+                        "samplerate": int(d["default_samplerate"] or 48000)}
+            except Exception as exc:
+                self.log(f"[voice-in] bad mic index {override}: {exc}")
+        return pick_microphone(self.log)
+
+    def _feed(self, rec, data):
+        if not data:
+            return
+        if self.is_paused() or self.is_muted():
+            if not self._was_muted:
+                self._was_muted = True
+                try:
+                    rec.Reset()
+                except Exception:
+                    pass
+                self._state = "idle" if self._state == "armed" else self._state
+            return
+        if self._was_muted:
+            self._was_muted = False
+            try:
+                rec.Reset()
+            except Exception:
+                pass
+
+        try:
+            final = rec.AcceptWaveform(data)
+        except Exception as exc:
+            self.log(f"[voice-in] recognizer error: {exc}")
+            return
+        if final:
+            text = json.loads(rec.Result()).get("text", "").strip()
+            if text:
+                self._on_final(text)
+        else:
+            part = json.loads(rec.PartialResult()).get("partial", "")
+            if part:
+                self._on_partial(part)
+
+    def _wake_pos(self, text):
+        compacted = compact(text)
+        m = WAKE_RE.search(compacted)
+        return bool(m), compacted
+
+    def _on_partial(self, part):
+        if self._state == "idle":
+            hit, _ = self._wake_pos(part)
+            if hit:
+                self._state = "armed"
+                self._deadline = time.monotonic() + 6.0
+                self.log(f"[voice-in] wake (partial): {part}")
+
+    def _on_final(self, text):
+        hit, _ = self._wake_pos(text)
+        if self._state == "idle":
+            if not hit:
+                return
+            self.log(f"[voice-in] wake (final): {text}")
+            self._finish_utterance(hit, text)
+            return
+        self._finish_utterance(hit, text)
+
+    def _finish_utterance(self, hit, text):
+        """End of an utterance while armed or inside a command window."""
+        rest = (strip_wake(text) if hit else text).strip()
+        if len(rest) >= 2:
+            self._dispatch(rest)
+            return
+        if hit:
+            # the user only said the wake word: answer and wait for the command
+            self._state = "command"
+            self._deadline = time.monotonic() + 10.0
+            self.log("[voice-in] wake only")
+            self.on_wake()
+        else:
+            self._state = "idle"
+
+    def _dispatch(self, rest):
+        self._state = "idle"
+        self.log(f"[voice-in] command: {rest}")
+        try:
+            self.on_command(rest)
+        except Exception as exc:
+            self.log(f"[voice-in] handler error: {exc}")
+
+    def _check_deadline(self):
+        if self._state in ("armed", "command") and self._deadline:
+            if time.monotonic() > self._deadline:
+                prev = self._state
+                self._state = "idle"
+                self._deadline = 0.0
+                if prev == "armed":
+                    # user said only the wake word; Vosk never emitted a final
+                    self._state = "command"
+                    self._deadline = time.monotonic() + 10.0
+                    self.log("[voice-in] wake (silence)")
+                    try:
+                        self.on_wake()
+                    except Exception:
+                        pass
+                else:
+                    self.log("[voice-in] command window closed (no speech)")
+                    try:
+                        self.on_timeout()
+                    except Exception:
+                        pass

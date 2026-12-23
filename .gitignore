@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Runtime state and caches (regenerated on run)
+cache/
+tmp/
+jarvis.log
+*.log
+
+# Vosk speech models (downloaded separately, ~2 GB) — see README
+models/
+
+# Upstream macOS reference copy (not ours — see README for the source repo)
+reference/
+
+# Local per-machine overrides
+config.local.json
