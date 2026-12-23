@@ -277,15 +277,17 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 
 ### 本地内核 jarvis-brain（Qwen3-1.7B + LoRA，Ollama）
 
-`jarvis/fastpack.py` 里有 `BRAIN_MODEL = "jarvis-brain"`（可用环境变量 `JARVIS_BRAIN_MODEL` 覆盖，设为空即关闭），
-`brain_answer(text)` 走 Ollama 的 `http://127.0.0.1:11434/api/chat`（`think: false`，`num_predict: 140`，`temperature: 0.6`）。
-`app.py → _ask_fast` 的顺序变成：本地快答包 → **本地内核 jarvis-brain**（仅聊天类，不触发动作词）→ DeepSeek 直连流式 → hermes 带工具 → Kilo 免费备胎。
+`jarvis/fastpack.py` 里有 `BRAIN_MODEL = "jarvis-brain"`（环境变量 `JARVIS_BRAIN_MODEL` 可覆盖，置空即关闭），
+`brain_answer(text, system=…)` 走 Ollama `http://127.0.0.1:11434/api/chat`，**必须带 `"think": false`**（Qwen3 默认先思考，140 token 会被思考吃光、正文为空）。
+`app.py → _ask_fast` 顺序：本地快答包 → **jarvis-brain（仅聊天类）** → DeepSeek 直连流式 → hermes 带工具 → Kilo 免费备胎。配置项 `voice_local_brain`（默认 true）。
 
-- 训练/量化全流程在 `C:\Users\li\jarvis-brain`：`scripts/gen_data.py`（402 条对话）→ `train_lora.py`（r=16/alpha=32，3 epoch，166 秒，loss 1.91）→
-  `convert_hf_to_gguf.py`（f16 3.44 GB）→ `llama-quantize Q4_K_M`（1.03 GiB）→ `ollama create jarvis-brain -f Modelfile`。
-- 实测：`brain[jarvis-brain]: reply in 0.08–0.14s`，`ollama ps` 显示 100% GPU；`/api/chat` 必须带 `"think": false`，否则 num_predict 被思考吃掉、正文为空。
-- 底座 Qwen/Qwen3-1.7B 是 Apache-2.0，署名与许可见 `C:\Users\li\jarvis-brain\NOTICE.md`。
-- 登录自启：开始菜单启动项里的 `JarvisBrain-Ollama.lnk` 隐藏运行 `ollama serve`；用户 PATH 已加 `C:\Users\li\jarvis-brain\tools\ollama`。
+- 全流程在 `C:\Users\li\jarvis-brain`（详见那里的 README.md）：484 条对话 → LoRA r=16/alpha=32、3 epoch、283 秒、loss 1.74
+  → merge → f16 GGUF 3.44 GB → Q4_K_M 1.03 GiB（1,107,414,624 字节）→ `ollama create jarvis-brain -f Modelfile`。
+- 实测：`brain[jarvis-brain]: reply in 0.08–0.17s`（热态首字 0.01–0.05s，223 token/s），`ollama ps` 100% GPU，显存 1.6 GB；冷启动加载 2.9s。
+- 人设：称呼先生、≤3 句、先结论；删除/付款/对外发送只问“确认吗”，没确认绝不说“已发送/已删除/已付款”（训练 SYSTEM 里写死了这一条，5 次采样 25/25 合规）。
+- 局限：模型不知道当前时间和天气，会编；贾维斯里时间和天气由本地快答包先答，不会问到它。
+- 登录自启：启动文件夹里的 `JarvisBrain-Ollama.lnk` 隐藏运行 `ollama serve`；用户 PATH 已加 `C:\Users\li\jarvis-brain\tools\ollama`。
+- 底座 Qwen/Qwen3-1.7B 是 Apache-2.0，署名见 `C:\Users\li\jarvis-brain\NOTICE.md`。
 
 ### v13（Muse 脚本）合并说明：快答包不换，只取速度补丁
 

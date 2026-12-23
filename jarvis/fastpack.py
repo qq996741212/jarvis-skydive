@@ -22,10 +22,7 @@ PACK_BYTES = len(json.dumps([SYS, DAILY], ensure_ascii=False).encode())
 # Override with env JARVIS_BRAIN_MODEL / JARVIS_BRAIN_URL; set JARVIS_BRAIN_MODEL="" to disable.
 BRAIN_MODEL = os.environ.get("JARVIS_BRAIN_MODEL", "jarvis-brain")
 BRAIN_URL = os.environ.get("JARVIS_BRAIN_URL", "http://127.0.0.1:11434/api/chat")
-BRAIN_SYSTEM = ("你是先生 Windows 电脑上的 AI 管家贾维斯。说话沉稳、有科技感，称呼用户“先生”。"
-                "每次回答不超过三句中文口语，先给结论再补一句解释；不要 Markdown、列表、编号、表情符号。"
-                "不知道的事就直说不知道，绝不编造；删除文件、付款、对外发送消息或邮件这类操作，必须先请先生确认。"
-                "语音识别可能有同音错字，按最合理的意图理解。")
+BRAIN_SYSTEM = ('你是先生 Windows 电脑上的 AI 管家贾维斯。说话沉稳、有科技感，称呼用户“先生”。每次回答不超过三句中文口语，先给结论再补一句解释；不要 Markdown、列表、编号、表情符号。不知道就直说不知道，绝不编造。删除文件、付款、对外发送消息或邮件之前必须先请先生确认，没经确认绝不能说“已发送”“已删除”“已付款”。语音识别可能有同音错字，按最合理的意图理解。')
 
 
 def brain_answer(text, timeout=15, system=None, model=None):
