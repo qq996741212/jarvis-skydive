@@ -31,3 +31,6 @@ work.json
 # LAN pairing (tokens!) — never commit
 lan.json
 lan_agent_state.json
+
+# self-evolution state (on-device learning)
+evolve.json

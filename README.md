@@ -119,6 +119,25 @@ python lan_agent.py --name shufang --install-startup  :: 同时写开机自启�
 「扫描并连接」的“已连接”措辞改成“可直接连上”（原来把“管理网页可达”也叫已连接，不准确）；
 本机有多张虚拟网卡（10.222.222.1 等）时只取默认路由那张，避免同一个代理被报两遍。
 
+### v11：本地自我进化（Muse v11）
+
+在本机学，只存 `evolve.json`，不出网：
+
+| 说法 | 作用 |
+|---|---|
+| 「以后我说 xxx 就是 yyy」 | 记成别名，之后说 xxx 直接按 yyy 办（本机秒答） |
+| 「忘记 xxx」 | 删掉这个别名 |
+| 「把 xxx 归为 电视 类」 | 改 `lan.json` 里该机器的分类，以后扫描按这个算 |
+| 「进化报告」/「你学到了什么」 | 报开关状态、学会几个说法、最常用 3 个、还没学会本地处理的 3 个（并提示用“以后我说…就是…”教它） |
+| 「开启自我进化」/「关闭自我进化」 | 开关（关掉后已学到的保留） |
+
+实测：语音说「以后我说看时间就是现在几点」→ 日志 `fastpack(local) reply via local`，`evolve.json` 写入
+`{"enabled": true, "aliases": {"看时间": "现在几点"}}`；再说「看时间」→ “先生，现在18点16分。”；「进化报告」→
+“自我进化开，学会1个你的说法。最常用：现在几点(1次)”；「忘记看时间」后再问「看时间」→ 不再本地答（回落 Hermes）。
+别名指向联网动作（如“找人”→ 扫描局域网）也验证过：同步路径返回 None → 异步路径解析别名后执行并答出扫描结果。
+对 Muse 原版的修正：它整份覆盖会退回旧版且丢了 `allow_network`；这里是合并——原 `race_answer` 改名 `_race_answer_inner`，
+新的 `race_answer(text, timeout, allow_network)` 保留学习逻辑并把 `allow_network` 传下去。`evolve.json` 已加进 `.gitignore`。
+
 对 Muse v8 原版的修正：`arp -a` 输出是 GBK，Muse 的 `text=True` 解码直接抛 `UnicodeDecodeError`（已改成 mbcs 解码）；
 探测改为并行（原来串行每台 1 秒）；本机 IP 用 `route print -4` 默认路由接口判断（这台机器默认路由走代理 TUN 198.18.0.1，
 原来的 UDP-connect 取到的是 198.18.0.1，会扫错网段）；结果按名字去重。Muse 的 v8 脚本会把 fastpack.py 整个覆盖回旧版

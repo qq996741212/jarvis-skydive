@@ -60,7 +60,7 @@ def _desktop_answer(clean):
     return None
 
 
-def race_answer(text, timeout=5, allow_network=True):
+def _race_answer_inner(text, timeout=5, allow_network=True):
     """(provider, answer) or None -> Hermes handles it. Local only.
 
     allow_network=False answers only what is fully local (no weather lookup), so it is
@@ -794,3 +794,81 @@ def _lan_scan_connect(clean):
     return (f"先生，扫描完成共{len(rows)}台。可直接连上的{len(connected)}台："
             + ("、".join(connected) or "无")
             + f"。待处理{len(waiting)}台：" + ("、".join(waiting) or "无") + "。")
+
+
+# --- local self-evolution: learns aliases, habits, corrections on-device ---
+_EVOLVE = Path(__file__).parent.parent / "evolve.json"
+
+
+def _evolve_data():
+    try:
+        d = json.loads(_EVOLVE.read_text(encoding="utf-8"))
+    except Exception:
+        d = {}
+    d.setdefault("enabled", True)
+    d.setdefault("aliases", {})
+    d.setdefault("counts", {})
+    d.setdefault("unknown", {})
+    return d
+
+
+def _evolve_save(d):
+    try:
+        _EVOLVE.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _evolve_command(raw, clean, d):
+    if clean in ("开启自我进化", "打开自我进化"):
+        d["enabled"] = True; _evolve_save(d)
+        return "先生，本地自我进化已开启。我会记住你的说法和习惯，只存本机。"
+    if clean in ("关闭自我进化", "停止进化"):
+        d["enabled"] = False; _evolve_save(d)
+        return "先生，自我进化已关闭，已学到的保留。"
+    m = re.match(r"^以后我说(.+?)就是(.+)$", clean)
+    if m:
+        d["aliases"][m.group(1)] = m.group(2); _evolve_save(d)
+        return f"先生，学会了：以后你说“{m.group(1)}”，我就按“{m.group(2)}”办。"
+    m = re.match(r"^忘记(.+)$", clean)
+    if m and m.group(1) in d["aliases"]:
+        del d["aliases"][m.group(1)]; _evolve_save(d)
+        return f"先生，已忘记“{m.group(1)}”这个说法。"
+    m = re.match(r"^把(.+?)归为(.+?)类?$", clean)
+    if m:
+        lan = _lan_data()
+        for key, info in lan["machines"].items():
+            if m.group(1) in (key, info.get("name", ""), info.get("ip", "")):
+                info["category"] = m.group(2); _lan_save(lan)
+                return f"先生，已把{m.group(1)}归为{m.group(2)}，以后扫描按这个算。"
+        return f"先生，还没发现{m.group(1)}，先扫描并连接一次。"
+    if clean in ("进化报告", "你学到了什么", "学习报告"):
+        top = sorted(d["counts"].items(), key=lambda x: -x[1])[:3]
+        miss = sorted(d["unknown"].items(), key=lambda x: -x[1])[:3]
+        return (f"先生，自我进化{'开' if d['enabled'] else '关'}，"
+                f"学会{len(d['aliases'])}个你的说法。"
+                + ("最常用：" + "、".join(f"{k}({v}次)" for k, v in top) + "。" if top else "")
+                + ("还没学会本地处理：" + "、".join(f"{k}({v}次)" for k, v in miss)
+                   + "。你教我一句“以后我说…就是…”我就能记住。" if miss else ""))
+    return None
+
+
+def race_answer(text, timeout=5, allow_network=True):
+    """Local fast pack with on-device learning. None -> Hermes."""
+    raw = text or ""
+    clean = re.sub(r"[\s，,。.!?！？]+", "", raw)
+    d = _evolve_data()
+    learned = _evolve_command(raw, clean, d)
+    if learned:
+        return "local", learned
+    if d["enabled"] and clean in d["aliases"]:
+        raw = d["aliases"][clean]
+        clean = re.sub(r"[\s，,。.!?！？]+", "", raw)
+    out = _race_answer_inner(raw, timeout, allow_network)
+    if d["enabled"] and clean:
+        if out:
+            d["counts"][clean] = d["counts"].get(clean, 0) + 1
+        else:
+            d["unknown"][clean] = d["unknown"].get(clean, 0) + 1
+        _evolve_save(d)
+    return out
