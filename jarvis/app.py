@@ -46,6 +46,11 @@ DEFAULTS = {
     "voice_control": True,
     "voice_followup": 10,
     "mic_device": None,
+    "voice_fast_answers": True,
+    "voice_lean": True,
+    "voice_toolsets": "terminal,file,web,computer_use",
+    "voice_model": "deepseek-flash",
+    "voice_provider": "deepseek",
 }
 
 L = {
@@ -346,10 +351,21 @@ class JarvisApp:
         exe = (shutil.which("hermes")
                or str(Path.home() / "AppData/Local/hermes/bin/hermes.exe"))
         prompt = self._voice_prompt(text)
+        args = [exe, "-z", prompt]
+        if self.cfg.get("voice_lean", True):
+            # lean call: no rules/memory/skills injection, only the toolsets a desktop
+            # butler needs, and the same fast model this assistant runs on
+            args += ["--ignore-rules", "-t",
+                     self.cfg.get("voice_toolsets") or "terminal,file,web,computer_use"]
+            if self.cfg.get("voice_model"):
+                args += ["-m", self.cfg["voice_model"]]
+            if self.cfg.get("voice_provider"):
+                args += ["--provider", self.cfg["voice_provider"]]
+        log(f"hermes call: {' '.join(args[2:])[:160]}")
         t0 = time.time()
         out = ""
         try:
-            r = subprocess.run([exe, "-z", prompt], capture_output=True, timeout=480,
+            r = subprocess.run(args, capture_output=True, timeout=480,
                                cwd=str(Path.home()), stdin=subprocess.DEVNULL,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             out = r.stdout.decode("utf-8", "replace").strip()
@@ -415,6 +431,8 @@ class JarvisApp:
             log("voice: stop speaking")
             self.speaker.stop()
             return
+        if self.cfg.get("voice_fast_answers", True) and self._fast_answer(clean):
+            return
         if self.thinking:
             log(f"voice: busy, ignoring {text!r}")
             return
@@ -426,6 +444,35 @@ class JarvisApp:
         self.ui.set_thinking(True)
         threading.Thread(target=self._ask_hermes, args=(text,), daemon=True,
                          name="jarvis-hermes").start()
+
+    def _fast_answer(self, clean):
+        """Answer trivial, fully deterministic questions locally (no Hermes round trip)."""
+        low = clean.lower()
+        zh = self.run.get("lang", "zh") == "zh"
+        time_qs = {"现在几点", "现在几点了", "现在几点钟", "几点了", "几点", "几点钟", "报时", "现在什么时间", "现在时间",
+                   "whattimeisit", "whatsthetime", "whatisthetime", "whattimeisitnow"}
+        date_qs = {"今天几号", "今天几月几号", "今天星期几", "今天周几", "今天日期", "几号", "星期几", "今天多少号",
+                   "whatsthedate", "whatisthedate", "whatdayisit", "whatstoday", "whatstodaysdate", "today"}
+        if low in {q.lower() for q in time_qs}:
+            now = datetime.datetime.now()
+            log("voice: local fast answer (time)")
+            self._followup_after_speech = True
+            if zh:
+                self.speak(f"先生，现在{now.hour}点{now.minute:02d}分。")
+            else:
+                self.speak(f"It is {now.hour}:{now.minute:02d}, sir.")
+            return True
+        if low in {q.lower() for q in date_qs}:
+            now = datetime.datetime.now()
+            log("voice: local fast answer (date)")
+            self._followup_after_speech = True
+            if zh:
+                wk = "一二三四五六日"[now.weekday()]
+                self.speak(f"先生，今天{now.month}月{now.day}号，星期{wk}。")
+            else:
+                self.speak(f"Today is {now.strftime('%A, %B %d')}, sir.")
+            return True
+        return False
 
     def _voice_reply(self, out):
         self.thinking = False

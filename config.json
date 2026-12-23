@@ -1,7 +1,7 @@
 {
   "voice_en": "en-GB-RyanNeural",
   "voice_zh": "zh-CN-YunyangNeural",
-  "rate": "-4%",
+  "rate": "+8%",
   "greeting": true,
   "lang": "zh",
   "remind_after": 300,
@@ -15,5 +15,10 @@
   "voice_control": true,
   "voice_followup": 10,
   "mic_device": null,
-  "wake_words": ["贾维斯", "小贾", "jarvis"]
+  "wake_words": ["贾维斯", "小贾", "jarvis"],
+  "voice_fast_answers": true,
+  "voice_lean": true,
+  "voice_toolsets": "terminal,file,web,computer_use",
+  "voice_model": "deepseek-flash",
+  "voice_provider": "deepseek"
 }

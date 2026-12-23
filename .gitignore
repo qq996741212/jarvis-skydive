@@ -17,3 +17,6 @@ reference/
 
 # Local per-machine overrides
 config.local.json
+
+# local backups
+*.bak-*

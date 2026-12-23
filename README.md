@@ -30,8 +30,19 @@
 - 说「安静」「别说话」立刻停掉正在播报的语音
 
 链路：麦克风(WDM-KS 独占) → 16 kHz 重采样 → 本地 Vosk 中文模型（`models/vosk-model-cn-0.22`，1.3 GB，优先；缺失则退到
-small 模型）→ 唤醒词正则（含“假为师/加维斯/贾伟…”等误识别写法）→ 指令文本 → `hermes -z <prompt>` 无头跑
-一轮 Hermes（带终端、computer-use 等工具，能把事真的做了）→ 回复先显示 `◆ 正在处理，先生…` 徽标 → 再朗读。
+small 模型）→ 唤醒词正则（含“假为师/加维斯/贾伟…”等误识别写法）→ 指令文本 → “现在几点/今天几号”这类直接本机回答；
+其余用 `hermes -z <prompt> --ignore-rules -t terminal,file,web,computer_use -m deepseek-flash --provider deepseek`
+无头跑一轮 Hermes → 回复先显示 `◆ 正在处理，先生…` 徽标 → 再朗读（语速 `+8%`）。
+
+速度与对齐（v2，按 Muse 的升级建议做的）：
+- `voice_prompt.txt` 换成“和先生的另一个助手对齐”的思维规矩：短指令直接做完先给结果、先核实再下结论、不编造、速度优先、
+  花钱/删除/对外发送先确认、被纠正一句话承认立刻重做；同时保留桌面操控（`computer_use`）与安全边界。
+- Hermes 调用精简：`--ignore-rules` 跳过 AGENTS.md/记忆/技能注入，工具集限定为终端/文件/网页/桌面，模型用和本助手相同的
+  `deepseek-flash`（provider `deepseek`）。实测“打开计算器”整条链路约 20 秒（之前 30–80 秒），纯聊天问答约 5–10 秒。
+- “现在几点/今天几号/星期几”等本机瞬时回答（日志 `voice: local fast answer`）。
+- 播报语速 `-4%` → `+8%`。
+- 注意：Muse 的脚本把工具集写成 `terminal,file,web`（没有 `computer_use`），这里保留成了 `terminal,file,web,computer_use`，
+  否则上一版的桌面操控权限会丢；要更省可自行在 `voice_toolsets` 里去掉。
 
 - 提示词模板：`voice_prompt.txt`（`{{COMMAND}}` 是识别出的指令），改它就能改贾维斯的人设和纠错规则。
 - 安全：说出的话在本机识别，只有识别后的文字会发给 Hermes；贾维斯自己播报时麦克风自动静音，不会被自己唤醒。
@@ -131,6 +142,10 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 | `voice_followup` | `10` | 回答后免唤醒继续说话的秒数 |
 | `wake_words` | `["贾维斯","小贾","jarvis"]` | 唤醒词列表（另有一组常见误识别写法内置） |
 | `mic_device` | `null` | 强制 sounddevice 输入设备序号；`null`=启动时自动探测 |
+| `voice_fast_answers` | `true` | “现在几点/今天几号”等直接本地答，不走 Hermes（毫秒级） |
+| `voice_lean` | `true` | Hermes 调用走精简模式：`--ignore-rules`（不注入规则/记忆/技能）+ 限定工具集 |
+| `voice_toolsets` | `terminal,file,web,computer_use` | 精简模式下启用的工具集（加上 `computer_use` 才有桌面操控） |
+| `voice_model` / `voice_provider` | `deepseek-flash` / `deepseek` | 语音指令用的模型与 provider（改成 `null` 就用 Hermes 默认模型） |
 
 ## 怎么判断 Skydive 的状态（以及局限）
 
