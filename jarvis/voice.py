@@ -211,7 +211,8 @@ class Speaker:
                 mci("close jarvis")
             except Exception:
                 pass
-            mci(f'open "{wav}" type waveaudio alias jarvis')
+            kind = "mpegvideo" if str(wav).lower().endswith(".mp3") else "waveaudio"
+            mci(f'open "{wav}" type {kind} alias jarvis')
             self._device_open = True
             mci("play jarvis")
         try:
@@ -233,12 +234,15 @@ class Speaker:
                 self._device_open = False
 
     def _render(self, text):
+        """edge-tts mp3 straight to MCI: no ffmpeg pass (was ~0.1-0.3 s per new sentence)."""
         voice = self.voice_for(text)
         key = hashlib.sha1(f"{voice}|{self.rate}|{text}".encode()).hexdigest()[:20]
-        wav = CACHE / f"{key}.wav"
+        mp3 = CACHE / f"{key}.mp3"
+        if mp3.exists() and mp3.stat().st_size > 1000:
+            return mp3
+        wav = CACHE / f"{key}.wav"  # older cache entries stay usable
         if wav.exists() and wav.stat().st_size > 1000:
             return wav
-        mp3 = CACHE / f"{key}.mp3"
         last = None
         for _ in range(2):
             try:
@@ -249,10 +253,4 @@ class Speaker:
                 last = exc
         if last:
             raise last
-        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(mp3), str(wav)],
-                       check=True, timeout=60)
-        try:
-            mp3.unlink()
-        except OSError:
-            pass
-        return wav
+        return mp3

@@ -1,7 +1,7 @@
 {
   "voice_en": "en-GB-RyanNeural",
   "voice_zh": "zh-CN-YunyangNeural",
-  "rate": "+8%",
+  "rate": "+12%",
   "greeting": true,
   "lang": "zh",
   "remind_after": 300,

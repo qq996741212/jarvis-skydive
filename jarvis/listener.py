@@ -33,6 +33,10 @@ WAKE_RE = re.compile(
 # partial text worth showing in the log when it did NOT match the wake word
 _NEAR_RE = re.compile(r"[贾假加嘉佳瓦维为伟威微唯雷]")
 
+# short, unambiguous commands we answer the moment they appear in a partial
+# (no need to wait for the end-of-utterance silence)
+EARLY_PHRASES = ("现在几点", "今天几号", "星期几", "桌面有什么", "桌面几个文件", "内存还剩多少")
+
 STOP_WORDS = {"安静", "别说了", "停止", "闭嘴", "停", "安静点", "不要说了", "stop", "quiet", "shutup"}
 
 
@@ -193,9 +197,10 @@ class Listener(threading.Thread):
 
         try:
             with sd.InputStream(device=self._device["index"], channels=1, samplerate=sr,
-                                dtype="int16", callback=cb, blocksize=max(256, sr // 20)):
+                                dtype="int16", callback=cb, blocksize=max(256, sr // 50)):
                 self.log("[voice-in] listening")
                 rec = KaldiRecognizer(self._model, ROOT_TARGET_RATE)
+                self._rec = rec
                 while not self._stop.is_set():
                     try:
                         block = self._q.get(timeout=0.2)
@@ -265,11 +270,24 @@ class Listener(threading.Thread):
         return False, compacted
 
     def _on_partial(self, part):
+        if self._state in ("armed", "command"):
+            compacted = compact(part)
+            for phrase in EARLY_PHRASES:
+                if compacted.endswith(phrase):
+                    self.log(f"[voice-in] early dispatch: {phrase}")
+                    rec = getattr(self, "_rec", None)
+                    if rec is not None:
+                        try:
+                            rec.Reset()  # swallow this utterance's final: no double dispatch
+                        except Exception:
+                            pass
+                    self._dispatch(phrase)
+                    return
         if self._state == "idle":
             hit, _ = self._wake_pos(part)
             if hit:
                 self._state = "armed"
-                self._deadline = time.monotonic() + 6.0
+                self._deadline = time.monotonic() + 1.5
                 self.log(f"[voice-in] wake (partial): {part}")
             elif _NEAR_RE.search(part):
                 now = time.monotonic()

@@ -275,6 +275,32 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 顺手修了 `voice.py` 的集流体：多条排队时不再在句子之间报 idle（徽标不闪、防止“接着说”窗口提前打开）。
 没效果的尝试：`--reasoning none/minimal` 没降延迟（4.7–6.7 秒，纯噪声）；少开工具集也没显著差别（5305→更少 token 但 API 侧命中缓存了）。
 
+### v13（Muse 脚本）合并说明：快答包不换，只取速度补丁
+
+Muse 的 v13 自带一份 `fastpack.py`（754 行、31.6 KB，base64 内嵌）。逐行对比后它比我们的**更旧**：没有
+`allow_network`、没有 mbcs 解码 `arp -a`、没有剪贴板 ctypes 严格原型、没有局域网 `_discover/_subnet_sweep`
+和「扫描并连接」，时间分支也没收同音字。所以**不覆盖**，我们的 `jarvis/fastpack.py`（338 字节数据包）原样保留。
+
+真正有用的补丁（已按我们的结构改写后合入）：
+
+| v13 补丁 | 我们的实现 |
+|---|---|
+| 采集块 50ms → 20ms | `listener.py` `blocksize=max(256, sr // 50)` |
+| 唤醒后等 6 秒 → 1.5 秒 | `_deadline = time.monotonic() + 1.5`（唤醒后 1.5 秒无后续就当作“只喊了名字”） |
+| 常用短句不等整句结束就派发 | `EARLY_PHRASES = (现在几点, 今天几号, 星期几, 桌面有什么, 桌面几个文件, 内存还剩多少)`；partial 里一出现就 `_dispatch`，并 `rec.Reset()` 吞掉这一句的 final（避免重复执行） |
+| TTS 直接播 mp3（跳过 ffmpeg） | `voice.py` `_render` 直接返回缓存的 `.mp3`，`_play` 用 MCI `type mpegvideo`；旧的 `.wav` 缓存仍可用。实测 `mode during mp3 playback: playing` |
+| UI 泵 60ms → 16ms | `root.after(16, self._pump)` ×2 |
+| 语速 +8% → +12% | `config.json rate` |
+| 短提示词 | `voice_prompt.txt` 2228 → 1020 字节（保留：称先生、1–2 句口语无 Markdown、先做后答先结论、核实再下结论、不编造、工具含 computer_use、花钱/删除/发送先确认、同音错字按意图理解） |
+
+没采纳的：v13 的 `_ask_fast` 里再播一句“在，先生，马上办。”——我们已经有 `voice_ack`（“好的，先生。”）在
+指令一进来就播，不重复；`rate=+12%` 会换缓存键，启动时 prewarm 会重新合成那几句问候。
+
+实测（重启后，扬声器 60–65% 音量播 TTS 模拟说话）：
+- 「贾维斯」→ `wake (partial)` … 0.6 秒后 `wake only`（原来要等 6 秒）；
+- 接着「现在几点了」→ `early dispatch: 现在几点` → 本地时间答案，没有再出现第二条 `command:`（无重复派发）；
+- 「贾维斯，现在几点了」整句 → 唤醒命中后本地毫秒级回答。
+
 ### 唤醒不灵时看哪里（v3 实测记录）
 
 用户反映“呼叫没反应”，日志里 42 分钟没有任何 `wake` 行。复现发现两个原因，都已修：

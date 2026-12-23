@@ -333,7 +333,7 @@ class JarvisApp:
         self.speaker.prewarm(all_greetings() + ["好的，先生。", "Right away, sir."])
         if self.run.get("voice_control"):
             self._start_listener()
-        self.ui.root.after(60, self._pump)
+        self.ui.root.after(16, self._pump)
         if getattr(self.args, "simulate_voice", None):
             self.ui.root.after(2500, lambda: self.q.put(("voice_command", self.args.simulate_voice)))
         if self.args.speak_now:
@@ -760,7 +760,7 @@ class JarvisApp:
                 except Exception:
                     log("handler error: " + traceback.format_exc())
         finally:
-            self.ui.root.after(60, self._pump)
+            self.ui.root.after(16, self._pump)
 
     def _handle(self, msg):
         kind = msg[0]
