@@ -43,7 +43,28 @@ small 模型）→ 唤醒词正则（含“假为师/加维斯/贾伟…”等�
 - 播报语速 `-4%` → `+8%`。
 - 即时应答音：指令进入 Hermes 的瞬间立刻播“好的，先生。”（英文 “Right away, sir.”），语音启动时已预渲染，1.9 秒的填空音
   播完若 Hermes 还在忙，徽标自动切回 `◆ 正在处理，先生…`；`voice_ack` 可关，`voice_ack_text` 可换台词。
-- 注意：Muse 的脚本把工具集写成 `terminal,file,web`（没有 `computer_use`），这里保留成了 `terminal,file,web,computer_use`，
+
+## 本地快答包（Fast Pack，`jarvis/fastpack.py`，按 Muse v7 脚本）
+
+不用网络、不用模型、毫秒级回答，命中的直接说，没命中的才走 Hermes（`voice_fastpack` 可关）：
+
+| 类别 | 例子 |
+|---|---|
+| 问候闲聊 | 「你好」「在吗」「谢谢」「你是谁」「听得到吗」 |
+| 时间日期 | 「现在几点」「今天几号」「今天星期几」 |
+| 桌面/下载/文档 | 「桌面几个文件」「桌面最新的是什么」「桌面有什么」「下载里最新的是什么」 |
+| 算数 / 随机 | 「一百加二十」「抛硬币」「骰子」「随机数」「我的IP」 |
+| 系统状态 | 「内存」「C盘剩多少」「电脑状态」 |
+| 备忘 / 待办 / 计时 | 「记一下 明天交报告」「我的备忘」「加个待办 买牛奶」「我的待办」「完成第1个待办」「开始计时」「计时多久了」 |
+| 剪贴板 | 「剪贴板里是什么」「这段多少字」 |
+| 找文件 | 「找一下 报告」 |
+| 开应用 / 文件夹 / 快捷方式 | 「打开记事本」「打开计算器」「打开桌面文件夹」「打开微信」（桌面和开始菜单里的 .lnk 都能按名字开） |
+| 天气 | 「今天天气」「明天天气」「冷吗/带伞吗」；换城市说「我在北京」——IP 定位（本机走代理时可能定到 Los Angeles），结果缓存 30 分钟到 `weather_cache.json` |
+
+实现细节：本地类（不含天气）在 `_voice_command` 里**同步**跑 `race_answer(text, allow_network=False)`，命中就直接说、连“好的，先生。”都不播；
+天气在 Hermes 线程里异步跑（先播“好的，先生。”再报结果）。备忘/计时数据存 `work.json`。
+对 Muse 原版的三处小修：剪贴板 64 位 ctypes 签名（否则句柄被截断）、字数统计的 `\s` 正则写错、`race_answer` 加了 `allow_network` 开关。
+ - 注意：Muse 的脚本把工具集写成 `terminal,file,web`（没有 `computer_use`），这里保留成了 `terminal,file,web,computer_use`，
   否则上一版的桌面操控权限会丢；要更省可自行在 `voice_toolsets` 里去掉。
 
 - 提示词模板：`voice_prompt.txt`（`{{COMMAND}}` 是识别出的指令），改它就能改贾维斯的人设和纠错规则。
@@ -150,6 +171,7 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 | `voice_model` / `voice_provider` | `deepseek-flash` / `deepseek` | 语音指令用的模型与 provider（改成 `null` 就用 Hermes 默认模型） |
 | `voice_ack` | `true` | 指令交给 Hermes 的瞬间先说一句填空（“好的，先生。” / “Right away, sir.”），盖住思考时间 |
 | `voice_ack_text` | `null` | 自定义填空那句话；`null`=按语言默认 |
+| `voice_fastpack` | `true` | 本地快答包（时间/桌面/算数/备忘/开应用/天气…），命中就不走 Hermes |
 
 ## 怎么判断 Skydive 的状态（以及局限）
 

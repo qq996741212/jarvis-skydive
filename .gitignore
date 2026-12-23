@@ -23,3 +23,7 @@ config.local.json
 
 # test instance logs
 jarvis-test*.log
+
+# fast pack state
+weather_cache.json
+work.json

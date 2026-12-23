@@ -1,0 +1,450 @@
+"""Jarvis fast pack, local edition: daily time + desktop browsing only.
+
+No cloud, no keys, no model download. Anything else returns None
+and Hermes handles it.
+"""
+import datetime
+import json
+import os
+import re
+from pathlib import Path
+
+SYS = "贾维斯，称先生。短答先结论，不确定明说，不编造。"
+DAILY = {
+    "你好": "先生好，我在。", "在吗": "在，先生。", "谢谢": "不客气，先生。",
+    "早上好": "早上好，先生。", "晚安": "晚安，先生。",
+    "你是谁": "我是贾维斯，先生。", "听得到吗": "听得很清楚，先生。",
+}
+PACK_BYTES = len(json.dumps([SYS, DAILY], ensure_ascii=False).encode())
+
+
+def _desktop():
+    home = Path.home()
+    for cand in (home / "Desktop", home / "OneDrive" / "Desktop",
+                 home / "桌面", home / "OneDrive" / "桌面"):
+        if cand.is_dir():
+            return cand
+    return home / "Desktop"
+
+
+def _items():
+    desk = _desktop()
+    try:
+        items = [p for p in desk.iterdir()
+                 if p.name.lower() != "desktop.ini" and not p.name.startswith(".")]
+    except Exception:
+        return desk, []
+    return desk, sorted(items, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def _desktop_answer(clean):
+    if "桌面" not in clean:
+        return None
+    _desk, items = _items()
+    files = [p for p in items if p.is_file()]
+    folders = [p for p in items if p.is_dir()]
+    if any(k in clean for k in ("几个", "多少", "数量")):
+        return f"先生，桌面有{len(files)}个文件、{len(folders)}个文件夹。"
+    if any(k in clean for k in ("最近", "最新", "刚")):
+        if not items:
+            return "先生，桌面是空的。"
+        top = items[0]
+        when = datetime.datetime.fromtimestamp(top.stat().st_mtime)
+        return f"先生，桌面最新的是{top.name}，{when.month}月{when.day}号{when.hour}点{when.minute:02d}分更新。"
+    if any(k in clean for k in ("有什么", "看看", "浏览", "列一下", "文件")):
+        if not items:
+            return "先生，桌面是空的。"
+        names = "、".join(p.name for p in items[:6])
+        more = f"，还有{len(items) - 6}项" if len(items) > 6 else ""
+        return f"先生，桌面共{len(items)}项，最近的是：{names}{more}。"
+    return None
+
+
+def race_answer(text, timeout=5, allow_network=True):
+    """(provider, answer) or None -> Hermes handles it. Local only.
+
+    allow_network=False answers only what is fully local (no weather lookup), so it is
+    safe to call synchronously on the UI thread.
+    """
+    clean = re.sub(r"[\s，,。.!?！？]+", "", text or "")
+    if clean in DAILY:
+        return "local", DAILY[clean]
+    now = datetime.datetime.now()
+    if clean in ("现在几点", "几点了", "报时", "时间"):
+        return "local", f"先生，现在{now.hour}点{now.minute:02d}分。"
+    if clean in ("今天几号", "今天星期几", "日期", "几号"):
+        return "local", f"先生，今天{now.month}月{now.day}号，星期{'一二三四五六日'[now.weekday()]}。"
+    work = _work(text or "", clean)
+    if work:
+        return "local", work
+    off = _offline(clean)
+    if off:
+        return "local", off
+    desk = _desktop_answer(clean)
+    if desk:
+        return "local", desk
+    if allow_network:
+        try:
+            weather = _weather(clean)
+        except Exception:
+            weather = None
+        if weather:
+            return "local", weather
+    return None
+
+
+# --- weather: autonomous, no key (IP location + Open-Meteo, cached) ---
+import time
+import urllib.parse
+import urllib.request
+
+_WC = {0: "晴", 1: "晴间多云", 2: "多云", 3: "阴", 45: "雾", 48: "雾",
+       51: "毛毛雨", 53: "毛毛雨", 55: "毛毛雨", 61: "小雨", 63: "中雨",
+       65: "大雨", 71: "小雪", 73: "中雪", 75: "大雪", 80: "阵雨",
+       81: "阵雨", 82: "暴雨", 85: "阵雪", 86: "阵雪", 95: "雷阵雨",
+       96: "雷阵雨", 99: "雷阵雨"}
+_CACHE = Path(__file__).parent.parent / "weather_cache.json"
+
+
+def _get(url, timeout=6):
+    req = urllib.request.Request(url, headers={"User-Agent": "jarvis-fastpack"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def _load_cache():
+    try:
+        return json.loads(_CACHE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_cache(data):
+    try:
+        _CACHE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _locate(cache):
+    if cache.get("lat") and cache.get("lon"):
+        return cache
+    for url, lat_k, lon_k, city_k in (
+            ("https://ipapi.co/json/", "latitude", "longitude", "city"),
+            ("http://ip-api.com/json/?fields=status,city,lat,lon", "lat", "lon", "city")):
+        try:
+            d = _get(url)
+            if d.get(lat_k) and d.get(lon_k):
+                cache.update(lat=d[lat_k], lon=d[lon_k], city=d.get(city_k, ""))
+                return cache
+        except Exception:
+            continue
+    return cache
+
+
+def _set_city(name):
+    q = urllib.parse.quote(name)
+    d = _get(f"https://geocoding-api.open-meteo.com/v1/search?name={q}&count=1&language=zh")
+    hit = (d.get("results") or [None])[0]
+    if not hit:
+        return None
+    cache = {"lat": hit["latitude"], "lon": hit["longitude"],
+             "city": hit.get("name", name)}
+    _save_cache(cache)
+    return cache["city"]
+
+
+def _weather(clean):
+    if clean.startswith("我在") and len(clean) > 2:
+        try:
+            city = _set_city(clean[2:].strip("市"))
+        except Exception:
+            city = None
+        return f"先生，位置已设为{city}。" if city else "先生，这个城市没查到。"
+    if not any(k in clean for k in ("天气", "下雨", "温度", "冷不冷", "热不热", "带伞")):
+        return None
+    cache = _load_cache()
+    fresh = time.time() - cache.get("ts", 0) < 1800 and cache.get("daily")
+    if not fresh:
+        cache = _locate(cache)
+        if not cache.get("lat"):
+            return "先生，我暂时定位不到位置，告诉我你在哪个城市就行。"
+        url = ("https://api.open-meteo.com/v1/forecast"
+               f"?latitude={cache['lat']}&longitude={cache['lon']}"
+               "&current=temperature_2m,weather_code"
+               "&daily=temperature_2m_max,temperature_2m_min,weather_code,"
+               "precipitation_probability_max&timezone=auto&forecast_days=2")
+        try:
+            d = _get(url)
+        except Exception:
+            if not cache.get("daily"):
+                return "先生，天气服务暂时连不上，稍后再问我。"
+        else:
+            cache.update(ts=time.time(), current=d["current"], daily=d["daily"])
+            _save_cache(cache)
+    cur, daily = cache["current"], cache["daily"]
+    city = cache.get("city") or "本地"
+    if "明天" in clean:
+        return (f"先生，{city}明天{_WC.get(daily['weather_code'][1], '多云')}，"
+                f"{round(daily['temperature_2m_min'][1])}到{round(daily['temperature_2m_max'][1])}度，"
+                f"降雨概率{daily['precipitation_probability_max'][1]}%。")
+    return (f"先生，{city}现在{_WC.get(cur['weather_code'], '多云')}，"
+            f"{round(cur['temperature_2m'])}度；今天{round(daily['temperature_2m_min'][0])}到"
+            f"{round(daily['temperature_2m_max'][0])}度，降雨概率{daily['precipitation_probability_max'][0]}%。")
+
+
+# --- offline extras: system, folders, math, chance, IP ---
+import random
+import shutil
+import socket
+
+_CN = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+       "六": 6, "七": 7, "八": 8, "九": 9, "十": 10, "百": 100, "千": 1000}
+
+
+def _num(s):
+    if s.replace(".", "", 1).isdigit():
+        return float(s)
+    total, cur = 0, 0
+    for ch in s:
+        v = _CN.get(ch)
+        if v is None:
+            return None
+        if v >= 10:
+            total += (cur or 1) * v
+            cur = 0
+        else:
+            cur = v
+    return float(total + cur)
+
+
+def _offline(clean):
+    if "抛硬币" in clean or "扔硬币" in clean:
+        return f"先生，{random.choice(['正面', '反面'])}。"
+    if "骰子" in clean:
+        return f"先生，{random.randint(1, 6)}点。"
+    if "随机数" in clean:
+        return f"先生，{random.randint(1, 100)}。"
+    if "IP地址" in clean.upper() or "我的IP" in clean.upper():
+        try:
+            ip = socket.gethostbyname(socket.gethostname())
+        except Exception:
+            ip = "查不到"
+        return f"先生，本机IP是{ip}。"
+    m = re.match(r"^(.+?)(加|减|乘以|乘|除以|除)(.+?)(等于多少|是多少)?$", clean)
+    if m:
+        a, b = _num(m.group(1)), _num(m.group(3))
+        if a is not None and b is not None:
+            op = m.group(2)
+            if op == "加":
+                r = a + b
+            elif op == "减":
+                r = a - b
+            elif op.startswith("乘"):
+                r = a * b
+            elif b == 0:
+                return "先生，除数不能是零。"
+            else:
+                r = a / b
+            return f"先生，等于{int(r) if r == int(r) else round(r, 2)}。"
+    if any(k in clean for k in ("内存", "磁盘", "硬盘", "C盘", "电脑状态", "电量", "电池")):
+        parts = []
+        try:
+            import ctypes
+            class MS(ctypes.Structure):
+                _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong),
+                            ("total", ctypes.c_ulonglong), ("avail", ctypes.c_ulonglong),
+                            ("pt", ctypes.c_ulonglong), ("pa", ctypes.c_ulonglong),
+                            ("vt", ctypes.c_ulonglong), ("va", ctypes.c_ulonglong),
+                            ("ea", ctypes.c_ulonglong)]
+            ms = MS(); ms.len = ctypes.sizeof(MS)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
+            parts.append(f"内存用了{ms.load}%，剩{ms.avail / 2**30:.0f}G")
+        except Exception:
+            pass
+        try:
+            du = shutil.disk_usage(Path.home().anchor or "C:\\")
+            parts.append(f"系统盘剩{du.free / 2**30:.0f}G")
+        except Exception:
+            pass
+        return "先生，" + "，".join(parts) + "。" if parts else None
+    for label, names in (("下载", ("Downloads", "下载")), ("文档", ("Documents", "文档"))):
+        if label in clean and not clean.startswith("打开") and any(k in clean for k in ("有什么", "最新", "最近", "几个", "文件")):
+            home = Path.home()
+            folder = next((home / n for n in names if (home / n).is_dir()), None)
+            if not folder:
+                return f"先生，没找到{label}文件夹。"
+            items = sorted((p for p in folder.iterdir() if not p.name.startswith(".")),
+                           key=lambda p: p.stat().st_mtime, reverse=True)
+            if not items:
+                return f"先生，{label}文件夹是空的。"
+            if any(k in clean for k in ("几个", "多少")):
+                return f"先生，{label}文件夹有{len(items)}项。"
+            return f"先生，{label}里最新的是{items[0].name}，共{len(items)}项。"
+    return None
+
+
+# --- work extras: notes, todos, find file, open apps, clipboard, timer ---
+import subprocess
+
+_WORK = Path(__file__).parent.parent / "work.json"
+
+
+def _work_data():
+    try:
+        return json.loads(_WORK.read_text(encoding="utf-8"))
+    except Exception:
+        return {"notes": [], "todos": [], "timer": None}
+
+
+def _work_save(d):
+    try:
+        _WORK.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _clipboard():
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        k = ctypes.windll.kernel32
+        u.OpenClipboard.argtypes = [wintypes.HWND]
+        u.OpenClipboard.restype = wintypes.BOOL
+        u.GetClipboardData.argtypes = [wintypes.UINT]
+        u.GetClipboardData.restype = ctypes.c_void_p
+        k.GlobalLock.argtypes = [ctypes.c_void_p]
+        k.GlobalLock.restype = ctypes.c_void_p
+        k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        k.GlobalUnlock.restype = wintypes.BOOL
+        if not u.OpenClipboard(None):
+            return ""
+        try:
+            h = u.GetClipboardData(13)  # CF_UNICODETEXT
+            if not h:
+                return ""
+            ptr = k.GlobalLock(h)
+            if not ptr:
+                return ""
+            try:
+                text = ctypes.c_wchar_p(ptr).value or ""
+            finally:
+                k.GlobalUnlock(h)
+            return text
+        finally:
+            u.CloseClipboard()
+    except Exception:
+        return ""
+
+
+def _work(raw, clean):
+    d = _work_data()
+    now = datetime.datetime.now()
+    stamp = f"{now.month}月{now.day}号{now.hour}点{now.minute:02d}分"
+    m = re.match(r"^(记一下|记个备忘|备忘一下)[:：]?\s*(.+)$", raw.strip())
+    if m:
+        d["notes"].append({"t": stamp, "text": m.group(2).strip()})
+        _work_save(d)
+        return f"先生，记下了：{m.group(2).strip()}"
+    if clean in ("我的备忘", "备忘有什么", "刚才记的", "备忘录"):
+        if not d["notes"]:
+            return "先生，还没有备忘。"
+        last = d["notes"][-3:]
+        return "先生，最近备忘：" + "；".join(n["text"] for n in last) + "。"
+    m = re.match(r"^(加个待办|添加待办|待办加一个)[:：]?\s*(.+)$", raw.strip())
+    if m:
+        d["todos"].append(m.group(2).strip())
+        _work_save(d)
+        return f"先生，待办加上了，现在共{len(d['todos'])}项。"
+    if clean in ("待办有什么", "我的待办", "待办列表"):
+        if not d["todos"]:
+            return "先生，待办是空的。"
+        return "先生，待办：" + "；".join(
+            f"{i + 1}.{t}" for i, t in enumerate(d["todos"][:5])) + "。"
+    m = re.match(r"^完成第?([0-9一二三四五六七八九十]+)个?待办?$", clean)
+    if m:
+        idx = int(_num(m.group(1)) or 0) - 1
+        if 0 <= idx < len(d["todos"]):
+            done = d["todos"].pop(idx)
+            _work_save(d)
+            return f"先生，已完成：{done}。还剩{len(d['todos'])}项。"
+        return "先生，没这个编号的待办。"
+    if clean in ("开始计时", "计时开始"):
+        d["timer"] = time.time()
+        _work_save(d)
+        return "先生，计时开始。"
+    if clean in ("计时多久了", "过了多久", "停止计时", "计时结束"):
+        if not d.get("timer"):
+            return "先生，没有正在计的时。"
+        mins = int((time.time() - d["timer"]) // 60)
+        secs = int((time.time() - d["timer"]) % 60)
+        if "停止" in clean or "结束" in clean:
+            d["timer"] = None
+            _work_save(d)
+        return f"先生，已经{mins}分{secs}秒。"
+    if clean in ("剪贴板里是什么", "剪贴板内容", "我复制了什么"):
+        text = _clipboard().strip()
+        return f"先生，剪贴板里是：{text[:80]}" if text else "先生，剪贴板是空的或不是文字。"
+    if clean in ("这段多少字", "剪贴板多少字", "字数统计"):
+        text = _clipboard()
+        nospace = len(re.sub(r"\s", "", text))
+        return f"先生，剪贴板共{len(text)}个字符，去掉空格{nospace}个。"
+    m = re.match(r"^(找一下|找文件|搜索文件)[:：]?\s*(.+)$", raw.strip())
+    if m:
+        kw = m.group(2).strip().lower()
+        home = Path.home()
+        roots = [_desktop()] + [home / n for n in ("Downloads", "Documents") if (home / n).is_dir()]
+        hits = []
+        for root in roots:
+            try:
+                hits += [p for p in root.iterdir() if kw in p.name.lower()]
+            except Exception:
+                pass
+        if not hits:
+            return f"先生，桌面、下载、文档里没找到带“{kw}”的文件。"
+        return "先生，找到：" + "、".join(p.name for p in hits[:5]) + "。"
+    apps = {"记事本": "notepad.exe", "计算器": "calc.exe", "画图": "mspaint.exe",
+            "任务管理器": "taskmgr.exe", "资源管理器": "explorer.exe",
+            "控制面板": "control.exe", "设置": "ms-settings:",
+            "浏览器": "msedge.exe", "edge浏览器": "msedge.exe",
+            "word": "winword.exe", "excel": "excel.exe", "ppt": "powerpnt.exe",
+            "终端": "wt.exe", "命令提示符": "cmd.exe", "powershell": "powershell.exe",
+            "截图工具": "SnippingTool.exe", "录音机": "SoundRecorder.exe"}
+    m = re.match(r"^打开(.+)$", clean)
+    if m:
+        target = m.group(1).strip()
+        home = Path.home()
+        folders = {"下载文件夹": home / "Downloads", "文档文件夹": home / "Documents",
+                   "桌面文件夹": _desktop(), "下载": home / "Downloads",
+                   "文档": home / "Documents", "桌面": _desktop()}
+        try:
+            if target.lower() in apps:
+                cmd = apps[target.lower()]
+                if cmd.endswith(":"):
+                    subprocess.Popen(["explorer.exe", cmd])
+                else:
+                    subprocess.Popen([cmd])
+                return f"先生，{target}已打开。"
+            if target in folders:
+                subprocess.Popen(["explorer.exe", str(folders[target])])
+                return f"先生，{target}已打开。"
+            # any desktop / start-menu shortcut by name, e.g. 打开微信
+            roots = [_desktop(),
+                     Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs",
+                     Path(os.environ.get("ProgramData", "")) / "Microsoft/Windows/Start Menu/Programs"]
+            for root in roots:
+                if not root.is_dir():
+                    continue
+                for p in root.rglob("*.lnk"):
+                    if target.lower() in p.stem.lower():
+                        os.startfile(str(p))
+                        return f"先生，{p.stem}已打开。"
+            return None  # not found locally, Hermes takes it
+        except Exception:
+            return None
+    if clean in ("今天干了什么", "今日小结", "工作小结"):
+        notes = [n["text"] for n in d["notes"][-3:]]
+        return (f"先生，今天记了{len(d['notes'])}条备忘，待办还剩{len(d['todos'])}项。"
+                + ("最近记的是：" + "；".join(notes) + "。" if notes else ""))
+    return None

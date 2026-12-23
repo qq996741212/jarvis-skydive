@@ -17,6 +17,7 @@
   "mic_device": null,
   "wake_words": ["贾维斯", "小贾", "jarvis"],
   "voice_fast_answers": true,
+  "voice_fastpack": true,
   "voice_lean": true,
   "voice_toolsets": "terminal,file,web,computer_use",
   "voice_model": "deepseek-flash",

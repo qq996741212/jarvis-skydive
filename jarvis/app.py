@@ -53,6 +53,7 @@ DEFAULTS = {
     "voice_provider": "deepseek",
     "voice_ack": True,
     "voice_ack_text": None,
+    "voice_fastpack": True,
 }
 
 L = {
@@ -440,6 +441,12 @@ class JarvisApp:
             return
         if self.cfg.get("voice_fast_answers", True) and self._fast_answer(clean):
             return
+        if self.cfg.get("voice_fastpack", True):
+            quick = self._fastpack_local(text)
+            if quick:
+                self._followup_after_speech = True
+                self.speak(quick)
+                return
         if self.thinking:
             log(f"voice: busy, ignoring {text!r}")
             return
@@ -447,14 +454,41 @@ class JarvisApp:
         self._followup_after_speech = False
         if self.listener:
             self.listener.cancel_window()
-        log(f"voice: asking Hermes: {text!r}")
+        log(f"voice: command -> fast pack / Hermes: {text!r}")
         if self.cfg.get("voice_ack", True):
             # play the filler immediately; the real reply queues behind it
             self.speak(self.ack_text())
             log(f"voice: ack {self.ack_text()!r}")
         self.ui.set_thinking(True)
-        threading.Thread(target=self._ask_hermes, args=(text,), daemon=True,
+        threading.Thread(target=self._ask_fast, args=(text,), daemon=True,
                          name="jarvis-hermes").start()
+
+    def _fastpack_local(self, text):
+        """Try the local-only part of the fast pack synchronously (no network, no Hermes)."""
+        try:
+            from .fastpack import race_answer
+            out = race_answer(text, allow_network=False)
+        except Exception as exc:
+            log(f"fastpack(local) failed: {exc}")
+            return None
+        if out:
+            log(f"fastpack(local) reply via {out[0]}")
+            return out[1]
+        return None
+
+    def _ask_fast(self, text):
+        """Fast pack first (incl. weather), Hermes for everything else."""
+        try:
+            from .fastpack import race_answer
+            out = race_answer(text)
+        except Exception as exc:
+            log(f"fastpack failed: {exc}")
+            out = None
+        if out:
+            log(f"fastpack reply via {out[0]}")
+            self.q.put(("voice_reply", out[1]))
+        else:
+            self._ask_hermes(text)
 
     def _fast_answer(self, clean):
         """Answer trivial, fully deterministic questions locally (no Hermes round trip)."""
