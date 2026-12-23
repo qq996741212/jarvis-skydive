@@ -250,6 +250,21 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 | `voice_ack_text` | `null` | 自定义填空那句话；`null`=按语言默认 |
 | `voice_fastpack` | `true` | 本地快答包（时间/桌面/算数/备忘/开应用/天气…），命中就不走 Hermes |
 
+### 语音 API：两个 provider（deepseek 付费 / MegaSeek 免费中转）
+
+- **deepseek / deepseek-flash**（默认）：`DEEPSEEK_API_KEY`，实测简单问答约 7 秒。
+- **megaseek / deepseek-v4.1-flash**（备胎）：`MEGASEEK_API_KEY`（`msk-` 开头），base_url `https://api.megaseek.dev/v1`。
+  它在 Hermes 的 `config.yaml → providers.megaseek` 里已配好，key 在 `%LOCALAPPDATA%\hermes\.env`。
+  - 免费档：每天 1 亿 token，**北京时间 08:00 重置**；限速 10 请求/分钟、3 并发。响应头直接带额度：
+    `x-quota-limit: 100000000`、`x-quota-used`、`x-quota-remaining`、`x-quota-reset`（unix 秒，即 08:00 CST）。
+  - 重新注册（key 失效时）：打开 megaseek.dev → 临时邮箱注册（密码单独设）→ 进 dashboard → 创建一个 `msk-` 开头的 key →
+    填进 `%LOCALAPPDATA%\hermes\.env` 的 `MEGASEEK_API_KEY=`（行尾不要留空格），
+    `hermes -z "Reply OK" --ignore-rules -t terminal -m deepseek-v4.1-flash --provider megaseek` 验证。
+  - **它是推理模型**：裸问一句 “OK” 也要 12–20 秒（`reasoning_tokens` 25–80），带管家提示词 30–70 秒，`reasoning_effort`
+    调到 none/low 也降不下来多少 → 所以默认用快的 deepseek-flash，MegaSeek 当备胎。
+  - **第三方中转站，不是 DeepSeek 官方**：别传敏感内容，别买它的付费 Pass。注意 Cloudflare 会挡 Python 默认 UA
+    （403 `error code: 1010`），自己写请求时要带 `User-Agent`（Hermes 自带没问题）。
+
 ## 怎么判断 Skydive 的状态（以及局限）
 
 - **在聆听**：读 `HKCU\…\CapabilityAccessManager\ConsentStore\microphone`，看是否有 Skydive / OpenAI 相关进程的
