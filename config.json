@@ -29,5 +29,7 @@
   "voice_fallback_model": "deepseek-v4.1-flash",
   "voice_fallback_provider": "megaseek",
   "voice_ack": true,
-  "voice_ack_text": null
+  "voice_ack_text": null,
+  "voice_direct": true,
+  "voice_direct_base": "https://api.deepseek.com"
 }

@@ -199,7 +199,9 @@ class Speaker:
             except Exception as exc:  # keep the companion alive
                 self.log(f"[voice] speech failed: {exc}")
             finally:
-                if gen == self._gen:
+                # stay "busy" while more sentences are queued: no idle flicker between
+                # streamed sentences, and the follow-up window only opens when all is spoken
+                if gen == self._gen and self._q.empty():
                     self._busy = False
                     self._notify()
 

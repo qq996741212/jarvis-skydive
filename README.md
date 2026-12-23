@@ -249,6 +249,28 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 | `voice_ack` | `true` | 指令交给 Hermes 的瞬间先说一句填空（“好的，先生。” / “Right away, sir.”），盖住思考时间 |
 | `voice_ack_text` | `null` | 自定义填空那句话；`null`=按语言默认 |
 | `voice_fastpack` | `true` | 本地快答包（时间/桌面/算数/备忘/开应用/天气…），命中就不走 Hermes |
+| `voice_direct` | `true` | 聊天类问题（不含“打开/删除/屏幕…”等动作词）直连 DeepSeek API 流式回答，逐句朗读，首句约 2–3 秒 |
+| `voice_direct_base` | `https://api.deepseek.com` | 直连流式通道的 base_url（key 取 `DEEPSEEK_API_KEY`） |
+
+### 推理时间：还能再快吗
+
+实测（本机，deepseek-flash）：
+
+| 路径 | 首句可听到的时间 | 说明 |
+|---|---|---|
+| hermes -z | 4–7 秒（回答 3 句时 4.3 秒才出整段） | ①进程启动约 1.4 秒 ②提示词 5305 token（其中 5120 走缓存）+ 工具 schema 预填充 ③`hermes -z` **不流式**，整段输出才打印 |
+| 直连 API 非流式 | 2.4–3 秒（冷启动 10 秒） | 省掉进程启动和 hermes 包装 |
+| 直连 API 流式（现采用） | **首 token 2.0 秒**，整段 2.2 秒 | 逐句推给 TTS，第一句一到就开播 |
+
+所以现在 jarvis 分成三条路：
+1. **本地快答包 / 时间日期**：毫秒级，不联网（原样）。
+2. **直连流式聊天**（`voice_direct`）：指令里没有动作词（打开/删除/屏幕/设置/文件/天气…）时，直接 `POST https://api.deepseek.com/chat/completions`（`stream: true`），
+   每收到一个句号/问号就 `voice_sentence` 入队开播；配 1.9 秒的“好的，先生。”填空，首句基本无缝接上；失败自动回落 hermes。
+   动作词判定见 `JarvisApp._TOOL_HINTS`（宁严勿松：误判为“要工具”只是慢几秒，误判为“不要工具”就会答“我做不了”）。
+3. **hermes -z（带工具）**：要开应用/点屏幕/改文件这类才走，延迟 6 秒–2 分钟不等（看工具调用次数）。
+
+顺手修了 `voice.py` 的集流体：多条排队时不再在句子之间报 idle（徽标不闪、防止“接着说”窗口提前打开）。
+没效果的尝试：`--reasoning none/minimal` 没降延迟（4.7–6.7 秒，纯噪声）；少开工具集也没显著差别（5305→更少 token 但 API 侧命中缓存了）。
 
 ### 语音 API：两个 provider（deepseek 付费 / MegaSeek 免费中转）
 

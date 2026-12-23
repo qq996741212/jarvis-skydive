@@ -10,6 +10,7 @@ import ctypes
 import datetime
 import json
 import logging
+import os
 import queue
 import re
 import shutil
@@ -57,6 +58,9 @@ DEFAULTS = {
     "voice_ack": True,
     "voice_ack_text": None,
     "voice_fastpack": True,
+    # streaming chat-only path (no tools): first sentence in ~2 s instead of ~5-7 s
+    "voice_direct": True,
+    "voice_direct_base": "https://api.deepseek.com",
 }
 
 L = {
@@ -280,6 +284,7 @@ class JarvisApp:
 
         # voice control (microphone -> Vosk -> Hermes)
         self.thinking = False
+        self._stream_cancel = threading.Event()
         self.listener = None
         self._followup_after_speech = False
         self._voice_prompt_file = ROOT / "voice_prompt.txt"
@@ -475,6 +480,7 @@ class JarvisApp:
         clean = re.sub(r"[\s，,。.!?！？]+", "", text)
         if clean in ("安静", "别说了", "停止", "闭嘴", "停", "不要说了", "安静点") or clean.lower() in ("stop", "quiet"):
             log("voice: stop speaking")
+            self._stream_cancel.set()
             self.speaker.stop()
             return
         if self.cfg.get("voice_fast_answers", True) and self._fast_answer(clean):
@@ -490,6 +496,7 @@ class JarvisApp:
             return
         self.thinking = True
         self._followup_after_speech = False
+        self._stream_cancel.clear()
         if self.listener:
             self.listener.cancel_window()
         log(f"voice: command -> fast pack / Hermes: {text!r}")
@@ -525,8 +532,107 @@ class JarvisApp:
         if out:
             log(f"fastpack reply via {out[0]}")
             self.q.put(("voice_reply", out[1]))
+        elif self.cfg.get("voice_direct", True) and not self._needs_tools(text):
+            self._ask_direct(text)
         else:
             self._ask_hermes(text)
+
+    # --- direct streaming chat path (no tools) ----------------------------
+    _TOOL_HINTS = ("打开", "关闭", "关掉", "启动", "运行", "执行", "安装", "卸载", "删除", "删掉",
+                   "移动", "复制", "重命名", "新建", "创建", "保存", "截图", "截屏", "屏幕",
+                   "点击", "点一下", "拖动", "滚动", "输入", "打字", "窗口", "切换", "音量",
+                   "静音", "播放", "暂停", "搜", "查一下", "查查", "下载", "上传", "发送",
+                   "发消息", "邮件", "提醒", "闹钟", "关机", "重启", "锁屏", "设置",
+                   "配置", "替换", "压缩", "解压", "扫描", "连接", "唤醒", "整理", "备份",
+                   "文件", "文件夹", "天气")
+
+    def _needs_tools(self, text):
+        """True when the spoken command likely has to operate the computer (tools)."""
+        clean = re.sub(r"[\s，,。.!?！？]+", "", text or "")
+        return any(w in clean for w in self._TOOL_HINTS)
+
+    def _deepseek_key(self):
+        k = os.environ.get("DEEPSEEK_API_KEY")
+        if k:
+            return k.strip()
+        try:
+            env = Path.home() / "AppData/Local/hermes/.env"
+            for line in env.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("DEEPSEEK_API_KEY="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+        except Exception:
+            pass
+        return ""
+
+    def _direct_system(self):
+        if self.run.get("lang", "zh") != "zh":
+            return ("You are Jarvis, the AI butler on the user's Windows PC. Answer in one or two "
+                    "short spoken sentences of plain English, address the user as 'sir', give the "
+                    "answer first, no markdown, no lists, no emoji. Say plainly when you don't know.")
+        return ("你是先生 Windows 电脑上的 AI 管家贾维斯。用一到两句中文口语回答，称呼“先生”；"
+                "先给结论再补细节；不要 Markdown、列表、表情符号（会被朗读）；不确定就直说，不编造。")
+
+    def _ask_direct(self, text):
+        """Stream a chat-only answer straight from the DeepSeek API, one sentence at a time."""
+        import urllib.request
+        base = (self.cfg.get("voice_direct_base") or "https://api.deepseek.com").rstrip("/")
+        key = self._deepseek_key()
+        model = self.cfg.get("voice_model") or "deepseek-flash"
+        if not key:
+            log("direct: no DEEPSEEK_API_KEY; falling back to Hermes")
+            self._ask_hermes(text)
+            return
+        body = {"model": model, "stream": True, "max_tokens": 400, "temperature": 0.5,
+                "messages": [{"role": "system", "content": self._direct_system()},
+                             {"role": "user", "content": text}]}
+        req = urllib.request.Request(base + "/chat/completions", data=json.dumps(body).encode("utf-8"),
+                                     headers={"Authorization": "Bearer " + key,
+                                              "Content-Type": "application/json",
+                                              "User-Agent": "jarvis-skydive"})
+        t0 = time.time()
+        buf, spoken, got = "", 0, False
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                for raw in r:
+                    if self._stream_cancel.is_set():
+                        break
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        delta = json.loads(data)["choices"][0].get("delta", {})
+                    except Exception:
+                        continue
+                    piece = delta.get("content") or ""
+                    if not piece:
+                        continue
+                    got = True
+                    buf += piece
+                    while True:
+                        m = re.search(r"[。！？!?；;\n]", buf)
+                        if not m:
+                            break
+                        sent, buf = buf[:m.end()].strip(), buf[m.end():]
+                        if sent:
+                            if spoken == 0:
+                                log(f"direct: first sentence in {time.time() - t0:.1f}s")
+                            spoken += 1
+                            self.q.put(("voice_sentence", sent))
+        except Exception as exc:
+            log(f"direct stream failed: {exc}")
+        if not got:
+            log("direct: no text; falling back to Hermes")
+            self._ask_hermes(text)
+            return
+        rest = buf.strip()
+        if rest:
+            spoken += 1
+            self.q.put(("voice_sentence", rest))
+        log(f"direct: {spoken} sentence(s) in {time.time() - t0:.1f}s")
+        self.q.put(("voice_stream_done", None))
 
     def _fast_answer(self, clean):
         """Answer trivial, fully deterministic questions locally (no Hermes round trip)."""
@@ -606,6 +712,13 @@ class JarvisApp:
             self.speak(line)
         elif kind == "voice_command":
             self._voice_command(msg[1])
+        elif kind == "voice_sentence":
+            self.speak(msg[1])
+        elif kind == "voice_stream_done":
+            self.thinking = False
+            self.ui.set_thinking(False)
+            self._followup_after_speech = True
+            log("voice: stream done")
         elif kind == "voice_reply":
             self._voice_reply(msg[1])
         elif kind == "voice_timeout":
