@@ -52,9 +52,21 @@ small 模型）→ 唤醒词正则（含“假为师/加维斯/贾伟…”等�
 ## 运行
 
 ```bash
-cd C:\Users\li\jarvis-skydive
+git clone https://github.com/qq996741212/jarvis-skydive.git
+cd jarvis-skydive
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 语音识别模型（不进 git，约 1.4 GB 下载）：放到 models\ 下解压
+mkdir models && cd models
+curl -LO https://alphacephei.com/vosk/models/vosk-model-cn-0.22.zip
+unzip vosk-model-cn-0.22.zip
+cd ..
+
 .venv\Scripts\pythonw.exe run.py            # 无控制台窗口
 ```
+
+还需要：ffmpeg（`PATH` 里，或 `C:\Users\<你>\AppData\Local\hermes\tools\ffmpeg-*\bin\ffmpeg.exe`）和 `hermes` CLI（语音指令交给它执行）。
 
 开机自启：把 `run.py` 的快捷方式（目标填 `.venv\Scripts\pythonw.exe`，参数 `run.py`，起始位置本目录）放进
 `shell:startup`。
@@ -70,6 +82,9 @@ cd C:\Users\li\jarvis-skydive
 | `--speak-and-exit "文本"` | 不启动界面，念完即退（探针） |
 | `--simulate` | 假装 Skydive 在聆听（UI 测试提醒流程） |
 | `--simulate-away` | 假装你离开了（配 `--simulate` 测自动停止） |
+| `--no-voice` | 本次运行关掉麦克风语音控制 |
+| `--simulate-voice "文本"` | 把文本当作说出的指令，走完整条链路（不用麦克风） |
+| `--mic-device N` | 强制指定麦克风设备序号（写进 config） |
 
 ## 让 Skydive 自己用说话条
 

@@ -1,0 +1,6 @@
+edge-tts
+pystray
+pillow
+sounddevice
+numpy
+vosk
