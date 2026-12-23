@@ -18,6 +18,71 @@ DAILY = {
 PACK_BYTES = len(json.dumps([SYS, DAILY], ensure_ascii=False).encode())
 
 
+# --- local brain: Ollama model "jarvis-brain" (Qwen3-1.7B + LoRA, ~1.1 GB, resident on GPU) ---
+# Override with env JARVIS_BRAIN_MODEL / JARVIS_BRAIN_URL; set JARVIS_BRAIN_MODEL="" to disable.
+BRAIN_MODEL = os.environ.get("JARVIS_BRAIN_MODEL", "jarvis-brain")
+BRAIN_URL = os.environ.get("JARVIS_BRAIN_URL", "http://127.0.0.1:11434/api/chat")
+BRAIN_SYSTEM = ("你是先生 Windows 电脑上的 AI 管家贾维斯。说话沉稳、有科技感，称呼用户“先生”。"
+                "每次回答不超过三句中文口语，先给结论再补一句解释；不要 Markdown、列表、编号、表情符号。"
+                "不知道的事就直说不知道，绝不编造；删除文件、付款、对外发送消息或邮件这类操作，必须先请先生确认。"
+                "语音识别可能有同音错字，按最合理的意图理解。")
+
+
+def brain_answer(text, timeout=15, system=None, model=None):
+    """Ask the local Ollama kernel. Returns the reply text, or None when it is unavailable."""
+    name = model or BRAIN_MODEL
+    if not name or not (text or "").strip():
+        return None
+    msgs = []
+    sys_txt = BRAIN_SYSTEM if system is None else system
+    if sys_txt:
+        msgs.append({"role": "system", "content": sys_txt})
+    msgs.append({"role": "user", "content": text})
+    body = {"model": name, "stream": False, "think": False,
+            "options": {"temperature": 0.6, "num_predict": 140}, "messages": msgs}
+    try:
+        req = urllib.request.Request(BRAIN_URL, data=json.dumps(body).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.load(r)
+        out = ((d.get("message") or {}).get("content") or "").strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def _app_path(name):
+    """Resolve a program through the registry App Paths (works for most installed apps)."""
+    try:
+        import winreg
+        key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+        want = name.lower().rstrip(".exe")
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                root = winreg.OpenKey(hive, key)
+            except Exception:
+                continue
+            with root:
+                i = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(root, i)
+                    except OSError:
+                        break
+                    i += 1
+                    if sub.lower().removesuffix(".exe") == want:
+                        try:
+                            with winreg.OpenKey(hive, key + "\\" + sub) as k:
+                                val, _ = winreg.QueryValueEx(k, "")
+                            if val and os.path.exists(val):
+                                return val
+                        except Exception:
+                            pass
+    except Exception:
+        pass
+    return None
+
+
 def _desktop():
     home = Path.home()
     for cand in (home / "Desktop", home / "OneDrive" / "Desktop",
@@ -437,13 +502,34 @@ def _work(raw, clean):
             roots = [_desktop(),
                      Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs",
                      Path(os.environ.get("ProgramData", "")) / "Microsoft/Windows/Start Menu/Programs"]
+            hits = []
             for root in roots:
                 if not root.is_dir():
                     continue
                 for p in root.rglob("*.lnk"):
-                    if target.lower() in p.stem.lower():
-                        os.startfile(str(p))
-                        return f"先生，{p.stem}已打开。"
+                    stem = p.stem.lower()
+                    if target.lower() == stem:
+                        hits = [p]  # exact name wins outright
+                        break
+                    if target.lower() in stem:
+                        hits.append(p)
+                if hits and hits[0].stem.lower() == target.lower():
+                    break
+            if hits:
+                os.startfile(str(hits[0]))
+                return f"先生，{hits[0].stem}已打开。"
+            # App Paths registered programs (e.g. chrome / code / wechat / douyin)
+            exe = _app_path(target)
+            if exe:
+                subprocess.Popen([exe])
+                return f"先生，{target}已打开。"
+            # anything on PATH
+            import shutil
+            for cand in (target, target + ".exe", target + ".cmd", target + ".bat"):
+                w = shutil.which(cand)
+                if w:
+                    subprocess.Popen([w])
+                    return f"先生，{target}已打开。"
             return None  # not found locally, Hermes takes it
         except Exception:
             return None

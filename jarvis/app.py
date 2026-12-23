@@ -68,6 +68,8 @@ DEFAULTS = {
     # streaming chat-only path (no tools): first sentence in ~2 s instead of ~5-7 s
     "voice_direct": True,
     "voice_direct_base": "https://api.deepseek.com",
+    "voice_context": True,
+    "voice_local_brain": True,
 }
 
 L = {
@@ -296,6 +298,8 @@ class JarvisApp:
         # voice control (microphone -> Vosk -> Hermes)
         self.thinking = False
         self._stream_cancel = threading.Event()
+        from .context import Context
+        self.ctx = Context()          # session context: last list / last opened / history
         self.listener = None
         self._followup_after_speech = False
         self._voice_prompt_file = ROOT / "voice_prompt.txt"
@@ -481,8 +485,12 @@ class JarvisApp:
             template = self._voice_prompt_file.read_text(encoding="utf-8")
         except Exception:
             pass
+        brief = self.ctx.brief() if self.cfg.get("voice_context", True) else ""
         if template:
-            return template.replace("{{COMMAND}}", text)
+            prompt = template.replace("{{COMMAND}}", text)
+            if brief:
+                prompt = brief + "\n\n" + prompt
+            return prompt
         if lang == "en":
             return (
                 "You are the user's AI butler on a Windows PC, called Jarvis. Speak calmly, briefly, "
@@ -500,7 +508,7 @@ class JarvisApp:
                 "numbers. If something failed, say plainly what didn't work.\n"
                 "Report the outcome in one or two short spoken sentences of plain English: no "
                 "markdown, no lists, no emoji.\n\n"
-                f"The user said: {text}"
+                + (brief + "\n\n" if brief else "") + f"The user said: {text}"
             )
         return (
             "你是用户 Windows 电脑上的 AI 管家，叫“贾维斯”（Jarvis）。说话沉稳简短，称呼用户“先生”。\n"
@@ -517,7 +525,7 @@ class JarvisApp:
             "- 不乱输密码、银行卡号、验证码。一次没成功就如实说哪里没成，不要假装做成了。\n"
             "如果指令只是聊天或提问，就简短回答；实在听不懂才简短反问一句。\n"
             "完成后用一到两句中文口语回报结果；不要 Markdown、不要列表、不要表情符号，因为回答会被朗读出来。\n\n"
-            f"用户说：{text}"
+            + (brief + "\n\n" if brief else "") + f"用户说：{text}"
         )
 
     def ack_text(self):
@@ -534,6 +542,10 @@ class JarvisApp:
             return
         if self.cfg.get("voice_fast_answers", True) and self._fast_answer(clean):
             return
+        if self.cfg.get("voice_context", True):
+            got = self._context_followup(text)
+            if got:
+                return
         if self.cfg.get("voice_fastpack", True):
             quick = self._fastpack_local(text)
             if quick:
@@ -557,6 +569,23 @@ class JarvisApp:
         threading.Thread(target=self._ask_fast, args=(text,), daemon=True,
                          name="jarvis-hermes").start()
 
+    def _context_followup(self, text):
+        """Answer 「第二个」「第2行第3个」「打开它」「下一个」 from the session context (ms)."""
+        try:
+            from .context import resolve
+            got = resolve(self.ctx, text)
+        except Exception as exc:
+            log(f"context follow-up failed: {exc}")
+            return None
+        if not got:
+            return None
+        msg, _ok = got
+        log(f"voice: context follow-up -> {msg[:70]!r}")
+        self.ctx.add_history(text, msg)
+        self._followup_after_speech = True
+        self.speak(msg)
+        return msg
+
     def _fastpack_local(self, text):
         """Try the local-only part of the fast pack synchronously (no network, no Hermes)."""
         try:
@@ -567,8 +596,17 @@ class JarvisApp:
             return None
         if out:
             log(f"fastpack(local) reply via {out[0]}")
+            self._observe(text, out[1])
             return out[1]
         return None
+
+    def _observe(self, cmd, reply):
+        """Remember what was just listed/opened so follow-ups and prompts have context."""
+        try:
+            from .context import observe
+            observe(self.ctx, cmd, reply)
+        except Exception as exc:
+            log(f"context observe failed: {exc}")
 
     def _ask_fast(self, text):
         """Fast pack first (incl. weather), Hermes for everything else."""
@@ -580,7 +618,10 @@ class JarvisApp:
             out = None
         if out:
             log(f"fastpack reply via {out[0]}")
+            self._observe(text, out[1])
             self.q.put(("voice_reply", out[1]))
+        elif (self.cfg.get("voice_local_brain", True) and not self._needs_tools(text)):
+            self._ask_brain(text)
         elif self.cfg.get("voice_direct", True) and not self._needs_tools(text):
             self._ask_direct(text)
         else:
@@ -593,7 +634,7 @@ class JarvisApp:
                    "静音", "播放", "暂停", "搜", "查一下", "查查", "下载", "上传", "发送",
                    "发消息", "邮件", "提醒", "闹钟", "关机", "重启", "锁屏", "设置",
                    "配置", "替换", "压缩", "解压", "扫描", "连接", "唤醒", "整理", "备份",
-                   "文件", "文件夹", "天气")
+                   "文件", "文件夹", "天气", "视频", "抖音", "第几个", "第几行")
 
     def _needs_tools(self, text):
         """True when the spoken command likely has to operate the computer (tools)."""
@@ -613,14 +654,25 @@ class JarvisApp:
             pass
         return ""
 
+    def _context_brief(self):
+        if not self.cfg.get("voice_context", True):
+            return ""
+        try:
+            return self.ctx.brief()
+        except Exception:
+            return ""
+
     def _direct_system(self):
         if self.run.get("lang", "zh") != "zh":
-            return ("You are Jarvis, the AI butler on the user's Windows PC. Answer in one or two "
+            base = ("You are Jarvis, the AI butler on the user's Windows PC. Answer in one or two "
                     "short spoken sentences of plain English, address the user as 'sir', give the "
                     "answer first, no markdown, no lists, no emoji. Say plainly when you don't know.")
-        return ("你是先生 Windows 电脑上的 AI 管家贾维斯。用一到两句中文口语回答，称呼“先生”；"
-                "先给结论再补细节；不要 Markdown、列表、表情符号（会被朗读）；不确定就直说，不编造。"
-                "用户的话来自语音识别，可能有同音错字（如“精彩极点”其实是“现在几点”），按最合理意图理解。")
+        else:
+            base = ("你是先生 Windows 电脑上的 AI 管家贾维斯。用一到两句中文口语回答，称呼“先生”；"
+                    "先给结论再补细节；不要 Markdown、列表、表情符号（会被朗读）；不确定就直说，不编造。"
+                    "用户的话来自语音识别，可能有同音错字（如“精彩极点”其实是“现在几点”），按最合理意图理解。")
+        brief = self._context_brief()
+        return base + ("\n" + brief if brief else "")
 
     def _stream_chat(self, base, headers, model, system, text, label, timeout=60):
         """SSE chat completion -> speaks sentence by sentence. Returns True when any text came."""
@@ -676,6 +728,28 @@ class JarvisApp:
         self.q.put(("voice_stream_done", None))
         return True
 
+    def _ask_brain(self, text):
+        """Local Ollama kernel (jarvis-brain) first; DeepSeek streaming chat as fallback."""
+        try:
+            from .fastpack import BRAIN_MODEL, brain_answer
+        except Exception as exc:
+            log(f"brain import failed: {exc}")
+            self._ask_direct(text)
+            return
+        brief = self._context_brief()
+        system = None
+        if brief:
+            from .fastpack import BRAIN_SYSTEM
+            system = BRAIN_SYSTEM + "\n" + brief
+        t0 = time.time()
+        out = brain_answer(text, system=system)
+        if out:
+            log(f"brain[{BRAIN_MODEL}]: reply in {time.time() - t0:.2f}s: {out[:120]!r}")
+            self.q.put(("voice_reply", out))
+            return
+        log("brain: local kernel unavailable; trying direct")
+        self._ask_direct(text)
+
     def _ask_direct(self, text):
         """Stream a chat-only answer straight from the DeepSeek API, one sentence at a time."""
         base = self.cfg.get("voice_direct_base") or "https://api.deepseek.com"
@@ -699,6 +773,9 @@ class JarvisApp:
             system = ("你是先生 Windows 电脑上的 AI 管家贾维斯。用一到两句中文口语回答，称呼“先生”；"
                       "先给结论再补细节；不要 Markdown、列表、符号；不确定就直说，不编造。"
                       "用户的话来自语音识别，可能有同音错字，按最合理意图理解。")
+        brief = self._context_brief()
+        if brief:
+            system += "\n" + brief
         for model in models:
             log(f"kilo: trying {model}")
             if self._stream_chat(base, None, model, system, text, f"kilo[{model}]"):
@@ -1050,20 +1127,34 @@ class JarvisApp:
             pass
 
     def _tray_menu(self):
+        import functools
+        # pystray inspects callables and insists on exactly (icon, item) / (item): bind
+        # extra values with partial (lambdas with default args are rejected -> tray dies)
+
+        def _set_voice(f, v, icon=None, item=None):
+            self.q.put(("set_voice", f, v))
+
+        def _voice_on(f, v, item=None):
+            return self.cfg.get(f) == v
+
+        def _set_pos(p, icon=None, item=None):
+            self.q.put(("set_bar_position", p))
+
+        def _pos_on(p, item=None):
+            return self.run.get("bar_position") == p
+
         def voice_items(field, table):
             for label, vname in table.items():
                 yield pystray.MenuItem(
-                    label,
-                    lambda icon, item, f=field, v=vname: self.q.put(("set_voice", f, v)),
-                    checked=lambda item, f=field, v=vname: self.cfg[f] == v, radio=True)
+                    label, functools.partial(_set_voice, field, vname),
+                    checked=functools.partial(_voice_on, field, vname), radio=True)
 
         def positions():
             for label, pid in (("Bottom Left", "bottomLeft"), ("Bottom Right", "bottomRight"),
                                ("Top Center", "topCenter")):
                 yield pystray.MenuItem(
-                    label,
-                    lambda icon, item, p=pid: self.q.put(("set_bar_position", p)),
-                    checked=lambda item, p=pid: self.run.get("bar_position") == p, radio=True)
+                    label, functools.partial(_set_pos, pid),
+                    checked=functools.partial(_pos_on, pid), radio=True)
 
         return pystray.Menu(
             pystray.MenuItem("Speak text…  (Ctrl+Alt+J)",
@@ -1071,13 +1162,13 @@ class JarvisApp:
             pystray.MenuItem("Stop speaking  (Ctrl+Alt+.)",
                              lambda: self.q.put(("stop_speak",))),
             pystray.MenuItem("Replay last line", lambda: self.q.put(("replay",))),
-            pystray.MenuItem("Speak Bar Position", pystray.Menu(positions)),
+            pystray.MenuItem("Speak Bar Position", pystray.Menu(*positions())),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(lambda item: "语音控制 “贾维斯”（麦克风）",
                              lambda: self.q.put(("toggle", "voice_control")),
                              checked=lambda item: self.run.get("voice_control", True)),
-            pystray.MenuItem("English voice", pystray.Menu(voice_items("voice_en", voice.VOICES_EN))),
-            pystray.MenuItem("中文声音", pystray.Menu(voice_items("voice_zh", voice.VOICES_ZH))),
+            pystray.MenuItem("English voice", pystray.Menu(*voice_items("voice_en", voice.VOICES_EN))),
+            pystray.MenuItem("中文声音", pystray.Menu(*voice_items("voice_zh", voice.VOICES_ZH))),
             pystray.MenuItem(lambda item: f"Jarvis 语言: {'中文' if self.run.get('lang') == 'zh' else 'English'}",
                              lambda: self.q.put(("toggle_lang",))),
             pystray.MenuItem("Greeting when Skydive starts",

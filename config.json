@@ -39,5 +39,7 @@
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
     "kilo-auto/free",
     "reflection/beam-contributor"
-  ]
+  ],
+  "voice_context": true,
+  "voice_local_brain": true
 }
