@@ -20,3 +20,6 @@ config.local.json
 
 # local backups
 *.bak-*
+
+# test instance logs
+jarvis-test*.log

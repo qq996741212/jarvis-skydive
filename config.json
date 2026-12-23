@@ -20,5 +20,7 @@
   "voice_lean": true,
   "voice_toolsets": "terminal,file,web,computer_use",
   "voice_model": "deepseek-flash",
-  "voice_provider": "deepseek"
+  "voice_provider": "deepseek",
+  "voice_ack": true,
+  "voice_ack_text": null
 }

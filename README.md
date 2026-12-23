@@ -41,6 +41,8 @@ small 模型）→ 唤醒词正则（含“假为师/加维斯/贾伟…”等�
   `deepseek-flash`（provider `deepseek`）。实测“打开计算器”整条链路约 20 秒（之前 30–80 秒），纯聊天问答约 5–10 秒。
 - “现在几点/今天几号/星期几”等本机瞬时回答（日志 `voice: local fast answer`）。
 - 播报语速 `-4%` → `+8%`。
+- 即时应答音：指令进入 Hermes 的瞬间立刻播“好的，先生。”（英文 “Right away, sir.”），语音启动时已预渲染，1.9 秒的填空音
+  播完若 Hermes 还在忙，徽标自动切回 `◆ 正在处理，先生…`；`voice_ack` 可关，`voice_ack_text` 可换台词。
 - 注意：Muse 的脚本把工具集写成 `terminal,file,web`（没有 `computer_use`），这里保留成了 `terminal,file,web,computer_use`，
   否则上一版的桌面操控权限会丢；要更省可自行在 `voice_toolsets` 里去掉。
 
@@ -146,6 +148,8 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 | `voice_lean` | `true` | Hermes 调用走精简模式：`--ignore-rules`（不注入规则/记忆/技能）+ 限定工具集 |
 | `voice_toolsets` | `terminal,file,web,computer_use` | 精简模式下启用的工具集（加上 `computer_use` 才有桌面操控） |
 | `voice_model` / `voice_provider` | `deepseek-flash` / `deepseek` | 语音指令用的模型与 provider（改成 `null` 就用 Hermes 默认模型） |
+| `voice_ack` | `true` | 指令交给 Hermes 的瞬间先说一句填空（“好的，先生。” / “Right away, sir.”），盖住思考时间 |
+| `voice_ack_text` | `null` | 自定义填空那句话；`null`=按语言默认 |
 
 ## 怎么判断 Skydive 的状态（以及局限）
 

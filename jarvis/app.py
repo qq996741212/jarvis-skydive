@@ -51,6 +51,8 @@ DEFAULTS = {
     "voice_toolsets": "terminal,file,web,computer_use",
     "voice_model": "deepseek-flash",
     "voice_provider": "deepseek",
+    "voice_ack": True,
+    "voice_ack_text": None,
 }
 
 L = {
@@ -308,7 +310,7 @@ class JarvisApp:
         self.hotkeys.start()
         self.watcher.start()
         self._start_tray()
-        self.speaker.prewarm(all_greetings())
+        self.speaker.prewarm(all_greetings() + ["好的，先生。", "Right away, sir."])
         if self.run.get("voice_control"):
             self._start_listener()
         self.ui.root.after(60, self._pump)
@@ -361,7 +363,7 @@ class JarvisApp:
                 args += ["-m", self.cfg["voice_model"]]
             if self.cfg.get("voice_provider"):
                 args += ["--provider", self.cfg["voice_provider"]]
-        log(f"hermes call: {' '.join(args[2:])[:160]}")
+        log(f"hermes call: {' '.join(' '.join(args[2:]).split())[:200]}")
         t0 = time.time()
         out = ""
         try:
@@ -425,6 +427,11 @@ class JarvisApp:
             f"用户说：{text}"
         )
 
+    def ack_text(self):
+        """Short filler said the moment a command goes to Hermes, so the pause feels alive."""
+        lang = self.run.get("lang", "zh")
+        return self.cfg.get("voice_ack_text") or ("好的，先生。" if lang == "zh" else "Right away, sir.")
+
     def _voice_command(self, text):
         clean = re.sub(r"[\s，,。.!?！？]+", "", text)
         if clean in ("安静", "别说了", "停止", "闭嘴", "停", "不要说了", "安静点") or clean.lower() in ("stop", "quiet"):
@@ -441,6 +448,10 @@ class JarvisApp:
         if self.listener:
             self.listener.cancel_window()
         log(f"voice: asking Hermes: {text!r}")
+        if self.cfg.get("voice_ack", True):
+            # play the filler immediately; the real reply queues behind it
+            self.speak(self.ack_text())
+            log(f"voice: ack {self.ack_text()!r}")
         self.ui.set_thinking(True)
         threading.Thread(target=self._ask_hermes, args=(text,), daemon=True,
                          name="jarvis-hermes").start()
@@ -509,10 +520,14 @@ class JarvisApp:
             self.speaker.stop()
         elif kind == "state":
             self.ui.set_badge(msg[1], msg[2])
-            if not msg[1] and self._followup_after_speech and self.listener:
-                self._followup_after_speech = False
-                self.listener.command_window(self.cfg.get("voice_followup", 10))
-                log("voice: follow-up window open")
+            if not msg[1]:
+                if self.thinking:
+                    # the ack filler finished; put the thinking badge back while Hermes works
+                    self.ui.set_thinking(True)
+                elif self._followup_after_speech and self.listener:
+                    self._followup_after_speech = False
+                    self.listener.command_window(self.cfg.get("voice_followup", 10))
+                    log("voice: follow-up window open")
         elif kind == "voice_wake":
             line = "在，先生。" if self.run.get("lang") == "zh" else "Yes, sir?"
             self._followup_after_speech = True
@@ -1092,8 +1107,14 @@ def main(argv=None):
     p.add_argument("--simulate-voice", metavar="TEXT", default=None,
                    help="feed TEXT as if it were a spoken command (pipeline test)")
     p.add_argument("--mic-device", type=int, default=None, help="force a sounddevice input index")
+    p.add_argument("--instance", default=None,
+                   help="run a second copy under its own single-instance name (testing)")
+    p.add_argument("--log-file", default=None, help="write the log to this file instead of jarvis.log")
     p.add_argument("--status", action="store_true", help="print detection state and exit")
     args = p.parse_args(argv)
+    if args.log_file:
+        logging.basicConfig(filename=args.log_file, level=logging.INFO, force=True,
+                            format="%(asctime)s %(levelname)s %(message)s", encoding="utf-8")
 
     if args.mic_device is not None:
         cfg = load_config()
@@ -1124,7 +1145,8 @@ def main(argv=None):
         time.sleep(0.3)
         return 0
 
-    handle = winutil.single_instance()
+    handle = winutil.single_instance(
+        "JarvisSkydiveCompanion" + (":" + args.instance if args.instance else ""))
     if handle is None:
         log("another Jarvis is already running; exiting")
         print("another Jarvis is already running")
