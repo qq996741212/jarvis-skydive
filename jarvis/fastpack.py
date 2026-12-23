@@ -84,7 +84,7 @@ def race_answer(text, timeout=5, allow_network=True):
     if desk:
         return "local", desk
     if allow_network:
-        lan = _lan(clean)
+        lan = _lan_scan_connect(clean) or _lan_classify(clean) or _lan(clean)
         if lan:
             return "local", lan
     if allow_network:
@@ -554,8 +554,11 @@ def _own_ips():
             ips.append(ip)
     except Exception:
         pass
-    return [ip for ip in ips
+    real = [ip for ip in ips
             if not ip.startswith(("127.", "169.254.")) and not ip.startswith("198.18.")]
+    # the default-route interface is the LAN we care about; virtual adapters (e.g. 10.222.222.x)
+    # would only duplicate the same agent or waste sweeps
+    return [first] if first in real else real
 
 
 def _subnet_sweep():
@@ -575,17 +578,28 @@ def _subnet_sweep():
     return set(own)
 
 
+def _discover():
+    """Sweep own /24s, read ARP, probe Jarvis agents on every host (incl. this PC)."""
+    own = _subnet_sweep()
+    arp = _arp_table()
+    for ip in own:
+        arp.pop(ip, None)  # this PC is probed below, not counted as a neighbour
+    agents = _probe_agents(list(arp) + list(own))
+    return arp, agents
+
+
+def _hosts(arp, agents):
+    """Every host worth inspecting: ARP neighbours plus agent IPs outside the ARP table."""
+    return list(arp) + [ip for ip in agents if ip not in arp]
+
+
 def _lan(clean):
     d = _lan_data()
     if clean in ("扫描局域网", "局域网有什么机器", "局域网机器", "看看局域网"):
-        own = _subnet_sweep()
-        arp = _arp_table()
-        for ip in own:
-            arp.pop(ip, None)
-        agents = _probe_agents(list(arp) + list(own))  # own PC too: an agent may run right here
+        arp, agents = _discover()
         for ip, name in agents.items():
             m = d["machines"].setdefault(name, {})
-            m.update(ip=ip, mac=arp.get(ip, m.get("mac", "")))
+            m.update(ip=ip, mac=arp.get(ip, m.get("mac", "")), agent=True)
         for ip, mac in arp.items():
             d["machines"].setdefault(ip, {}).update(ip=ip, mac=mac)
         _lan_save(d)
@@ -624,3 +638,159 @@ def _lan(clean):
         except Exception:
             return f"先生，联系不上{name}，它可能关机或代理没开。"
     return None
+
+
+# --- LAN classify by name/service + connect via legitimate routes ---
+import concurrent.futures
+
+_PORTS = {18765: "代理", 3389: "远程桌面", 445: "文件共享", 22: "SSH",
+          80: "网页", 443: "网页", 9100: "打印机", 5000: "NAS", 5001: "NAS",
+          32400: "媒体", 554: "摄像头"}
+_RULES = [
+    ("打印机", ("print", "printer", "canon", "epson", "brother", "打印机")),
+    ("NAS/存储", ("nas", "synology", "qnap", "diskstation", "存储")),
+    ("服务器", ("server", "srv", "服务器")),
+    ("游戏机/游戏电脑", ("game", "gaming", "xbox", "playstation", "ps5", "游戏")),
+    ("电视/盒子", ("tv", "television", "电视", "盒子", "mi-box", "appletv")),
+    ("手机/平板", ("iphone", "android", "phone", "ipad", "手机", "平板", "galaxy", "redmi", "huawei", "xiaomi")),
+    ("路由器/网关", ("router", "gateway", "openwrt", "路由器", "网关")),
+    ("摄像头", ("camera", "cam", "摄像头", "hikvision", "dahua")),
+    ("办公电脑", ("desktop", "laptop", "pc", "work", "office", "办公", "thinkpad", "dell", "lenovo", "hp-", "asus", "msi")),
+]
+
+
+def _classify(name, ports):
+    low = (name or "").lower()
+    for cat, keys in _RULES:
+        if any(k in low for k in keys):
+            return cat
+    if 9100 in ports:
+        return "打印机"
+    if 5000 in ports or 5001 in ports:
+        return "NAS/存储"
+    if 554 in ports:
+        return "摄像头"
+    if 3389 in ports or 445 in ports or 18765 in ports:
+        return "办公电脑"
+    if 22 in ports:
+        return "服务器"
+    return "未知设备"
+
+
+def _probe_ports(ip, timeout=0.35):
+    open_ports = []
+
+    def one(port):
+        try:
+            with socket.create_connection((ip, port), timeout=timeout):
+                return port
+        except Exception:
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(_PORTS)) as ex:
+        for p in ex.map(one, list(_PORTS)):
+            if p:
+                open_ports.append(p)
+    return open_ports
+
+
+def _hostname(ip):
+    try:
+        return socket.gethostbyaddr(ip)[0]
+    except Exception:
+        return ""
+
+
+def _lan_classify(clean):
+    d = _lan_data()
+    if clean in ("分类局域网", "局域网分类", "扫描并分类", "机器分类"):
+        arp, agents = _discover()
+        def inspect(ip):
+            name = agents.get(ip) or _hostname(ip) or ip
+            ports = _probe_ports(ip)
+            return ip, name, ports, _classify(name, ports)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+            rows = list(ex.map(inspect, _hosts(arp, agents)))
+        groups = {}
+        for ip, name, ports, cat in rows:
+            groups.setdefault(cat, []).append(f"{name}({ip})")
+            key = name if name in agents.values() else ip
+            d["machines"].setdefault(key, {}).update(
+                ip=ip, mac=arp.get(ip, ""), name=name, category=cat,
+                ports=ports, agent=ip in agents)
+        _lan_save(d)
+        summary = "；".join(f"{cat}{len(v)}台：{'、'.join(v[:3])}"
+                             for cat, v in sorted(groups.items()))
+        return f"先生，局域网共{len(rows)}台，已按名称和服务分类。{summary}。"
+    m = re.match(r"^连接(.+)$", clean)
+    if m:
+        target = m.group(1)
+        info = d["machines"].get(target)
+        if not info:
+            for v in d["machines"].values():
+                if target in (v.get("name", ""), v.get("category", ""), v.get("ip", "")):
+                    info = v
+                    break
+        if not info:
+            return f"先生，还没发现{target}，先说扫描并分类。"
+        ip, ports = info["ip"], info.get("ports", [])
+        try:
+            if info.get("token"):
+                return _lan(f"让{target}报状态") or f"先生，{target}代理未响应。"
+            if 3389 in ports:
+                subprocess.Popen(["mstsc.exe", f"/v:{ip}"])
+                return f"先生，正在用远程桌面连接{target}，登录要用它自己的账号密码，我不破解。"
+            if 445 in ports:
+                subprocess.Popen(["explorer.exe", f"\\\\{ip}"])
+                return f"先生，已打开{target}的文件共享，需要登录时会弹框。"
+            if 80 in ports or 443 in ports or 5000 in ports:
+                port = 5000 if 5000 in ports else (443 if 443 in ports else 80)
+                scheme = "https" if port == 443 else "http"
+                subprocess.Popen(["explorer.exe", f"{scheme}://{ip}:{port}"])
+                return f"先生，已打开{target}的管理网页。"
+            return (f"先生，{target}是{info.get('category', '未知设备')}，"
+                    "没有可直接连接的正规通道；装上代理或开启远程桌面/共享后才能连。")
+        except Exception:
+            return f"先生，连接{target}失败，它可能已关机。"
+    return None
+
+
+def _lan_scan_connect(clean):
+    if clean not in ("扫描并连接", "扫了连接", "连接所有机器", "全部连接"):
+        return None
+    d = _lan_data()
+    arp, agents = _discover()
+    def inspect(ip):
+        name = agents.get(ip) or _hostname(ip) or ip
+        ports = _probe_ports(ip)
+        return ip, name, ports, _classify(name, ports)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+        rows = list(ex.map(inspect, _hosts(arp, agents)))
+    connected, waiting = [], []
+    for ip, name, ports, cat in rows:
+        key = name if ip in agents else ip
+        info = d["machines"].setdefault(key, {})
+        info.update(ip=ip, mac=arp.get(ip, ""), name=name, category=cat,
+                    ports=ports, agent=ip in agents)
+        state = None
+        if ip in agents and info.get("token"):
+            state = "代理已连接，可语音控制"
+        elif 445 in ports:
+            try:
+                r = subprocess.run(["net", "use", f"\\\\{ip}\\IPC$"],
+                                   capture_output=True, timeout=6)
+                state = "文件共享已连接" if r.returncode == 0 else "文件共享需登录"
+            except Exception:
+                state = "文件共享需登录"
+        elif 3389 in ports:
+            state = "可远程桌面，连接时输它自己的密码"
+        elif 80 in ports or 443 in ports or 5000 in ports:
+            state = "管理网页可达"
+        elif ip in agents:
+            state = "代理已发现，填令牌后可控制"
+        (connected if state and "需" not in state and "填" not in state
+         else waiting).append(f"{name}[{cat}] {state or '无可连接通道'}")
+    _lan_save(d)
+    return (f"先生，扫描完成共{len(rows)}台。可直接连上的{len(connected)}台："
+            + ("、".join(connected) or "无")
+            + f"。待处理{len(waiting)}台：" + ("、".join(waiting) or "无") + "。")
