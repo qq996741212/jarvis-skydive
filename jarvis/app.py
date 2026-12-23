@@ -53,8 +53,15 @@ DEFAULTS = {
     "voice_model": "deepseek-flash",
     "voice_provider": "deepseek",
     # when the primary provider fails (bad key, 429, rate limit, slow/empty) retry once here
-    "voice_fallback_model": "deepseek-v4.1-flash",
-    "voice_fallback_provider": "megaseek",
+    "voice_fallback_model": None,
+    "voice_fallback_provider": None,
+    # free fallback via Kilo Gateway's anonymous lane (no key; free models only)
+    "kilo_fallback": True,
+    "kilo_base": "https://api.kilo.ai/api/gateway",
+    "kilo_models": ["upstage/solar-mini-4-5-free",
+                    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+                    "kilo-auto/free",
+                    "reflection/beam-contributor"],
     "voice_ack": True,
     "voice_ack_text": None,
     "voice_fastpack": True,
@@ -261,6 +268,10 @@ class JarvisApp:
         if getattr(args, "no_voice", False):
             self.run["voice_control"] = False
         self.run["stop_after"] = max(self.run["stop_after"], self.run["remind_after"])
+        if getattr(args, "simulate_primary_fail", False):
+            # test knob: break both primary routes so the Kilo fallback is exercised (not saved)
+            self.cfg["voice_direct_base"] = "https://api.deepseek.invalid"
+            self.cfg["voice_provider"] = "no-such-provider-zz"
 
         self.q = queue.Queue()
         self.ui = None
@@ -412,18 +423,34 @@ class JarvisApp:
         rc, out, dt = self._run_hermes(args)
         fb_provider = self.cfg.get("voice_fallback_provider")
         fb_model = self.cfg.get("voice_fallback_model")
-        if (self._hermes_failed(rc, out) and (fb_provider or fb_model)
+        failed = self._hermes_failed(rc, out)
+        if (failed and (fb_provider or fb_model)
                 and (fb_provider, fb_model) != (provider, model)):
             log(f"hermes primary failed in {dt:.1f}s (rc={rc}); retry with fallback "
                 f"{fb_provider}/{fb_model}")
             rc2, out2, dt2 = self._run_hermes(self._hermes_args(prompt, fb_provider, fb_model))
             dt += dt2
-            if out2.strip() and not self._hermes_failed(rc2, out2):
+            failed = self._hermes_failed(rc2, out2)
+            if not failed or not out.strip():
                 out = out2
-            elif not out.strip():
-                out = out2
+        if failed:
+            # every Hermes route failed: free Kilo fallback for chat, honest apology for actions
+            log(f"hermes failed in {dt:.1f}s (rc={rc})")
+            if self.cfg.get("kilo_fallback", True) and not self._needs_tools(text):
+                self._ask_kilo(text)
+                return
+            self.q.put(("voice_reply", self._apology(self._needs_tools(text))))
+            return
         log(f"voice reply in {dt:.1f}s: {out[:160]!r}")
         self.q.put(("voice_reply", out))
+
+    def _apology(self, needs_tools):
+        if self.run.get("lang", "zh") != "zh":
+            return ("I'm sorry, sir. I can't operate the computer right now."
+                    if needs_tools else "I'm sorry, sir. I can't reach my brain right now.")
+        if needs_tools:
+            return "抱歉，先生，执行通道出了点问题，我这会儿没法操作电脑。"
+        return "抱歉，先生，我这会儿连不上大脑，请稍后再叫我。"
 
     def _voice_prompt(self, text):
         lang = self.run.get("lang", "zh")
@@ -572,27 +599,20 @@ class JarvisApp:
         return ("你是先生 Windows 电脑上的 AI 管家贾维斯。用一到两句中文口语回答，称呼“先生”；"
                 "先给结论再补细节；不要 Markdown、列表、表情符号（会被朗读）；不确定就直说，不编造。")
 
-    def _ask_direct(self, text):
-        """Stream a chat-only answer straight from the DeepSeek API, one sentence at a time."""
+    def _stream_chat(self, base, headers, model, system, text, label, timeout=60):
+        """SSE chat completion -> speaks sentence by sentence. Returns True when any text came."""
         import urllib.request
-        base = (self.cfg.get("voice_direct_base") or "https://api.deepseek.com").rstrip("/")
-        key = self._deepseek_key()
-        model = self.cfg.get("voice_model") or "deepseek-flash"
-        if not key:
-            log("direct: no DEEPSEEK_API_KEY; falling back to Hermes")
-            self._ask_hermes(text)
-            return
         body = {"model": model, "stream": True, "max_tokens": 400, "temperature": 0.5,
-                "messages": [{"role": "system", "content": self._direct_system()},
+                "messages": [{"role": "system", "content": system},
                              {"role": "user", "content": text}]}
-        req = urllib.request.Request(base + "/chat/completions", data=json.dumps(body).encode("utf-8"),
-                                     headers={"Authorization": "Bearer " + key,
-                                              "Content-Type": "application/json",
-                                              "User-Agent": "jarvis-skydive"})
+        hdrs = {"Content-Type": "application/json", "User-Agent": "jarvis-skydive"}
+        hdrs.update(headers or {})
+        req = urllib.request.Request(base.rstrip("/") + "/chat/completions",
+                                     data=json.dumps(body).encode("utf-8"), headers=hdrs)
         t0 = time.time()
         buf, spoken, got = "", 0, False
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 for raw in r:
                     if self._stream_cancel.is_set():
                         break
@@ -618,21 +638,50 @@ class JarvisApp:
                         sent, buf = buf[:m.end()].strip(), buf[m.end():]
                         if sent:
                             if spoken == 0:
-                                log(f"direct: first sentence in {time.time() - t0:.1f}s")
+                                log(f"{label}: first sentence in {time.time() - t0:.1f}s")
                             spoken += 1
                             self.q.put(("voice_sentence", sent))
         except Exception as exc:
-            log(f"direct stream failed: {exc}")
+            log(f"{label} stream failed: {exc}")
         if not got:
-            log("direct: no text; falling back to Hermes")
-            self._ask_hermes(text)
-            return
+            return False
         rest = buf.strip()
         if rest:
             spoken += 1
             self.q.put(("voice_sentence", rest))
-        log(f"direct: {spoken} sentence(s) in {time.time() - t0:.1f}s")
+        log(f"{label}: {spoken} sentence(s) in {time.time() - t0:.1f}s")
         self.q.put(("voice_stream_done", None))
+        return True
+
+    def _ask_direct(self, text):
+        """Stream a chat-only answer straight from the DeepSeek API, one sentence at a time."""
+        base = self.cfg.get("voice_direct_base") or "https://api.deepseek.com"
+        key = self._deepseek_key()
+        model = self.cfg.get("voice_model") or "deepseek-flash"
+        if key and self._stream_chat(base, {"Authorization": "Bearer " + key}, model,
+                                     self._direct_system(), text, "direct"):
+            return
+        log("direct: failed; trying Kilo free fallback")
+        self._ask_kilo(text)
+
+    def _ask_kilo(self, text):
+        """Free fallback: Kilo Gateway anonymous lane (no key, free :free models only)."""
+        base = self.cfg.get("kilo_base") or "https://api.kilo.ai/api/gateway"
+        models = list(self.cfg.get("kilo_models") or ["upstage/solar-mini-4-5-free"])
+        if self.run.get("lang", "zh") != "zh":
+            system = ("You are Jarvis, the AI butler on the user's Windows PC. Answer in one or two "
+                      "short spoken sentences of plain English, address the user as 'sir', give the "
+                      "answer first, no markdown, no lists, no emoji. Say plainly when you don't know.")
+        else:
+            system = ("你是先生 Windows 电脑上的 AI 管家贾维斯。用一到两句中文口语回答，称呼“先生”；"
+                      "先给结论再补细节；不要 Markdown、列表、符号；不确定就直说，不编造。")
+        for model in models:
+            log(f"kilo: trying {model}")
+            if self._stream_chat(base, None, model, system, text, f"kilo[{model}]"):
+                return
+            time.sleep(1.0)
+        log("kilo: all free models failed")
+        self.q.put(("voice_reply", self._apology(False)))
 
     def _fast_answer(self, clean):
         """Answer trivial, fully deterministic questions locally (no Hermes round trip)."""
@@ -1295,6 +1344,8 @@ def main(argv=None):
     p.add_argument("--instance", default=None,
                    help="run a second copy under its own single-instance name (testing)")
     p.add_argument("--log-file", default=None, help="write the log to this file instead of jarvis.log")
+    p.add_argument("--simulate-primary-fail", action="store_true",
+                   help="break the primary API routes to exercise the Kilo fallback (testing)")
     p.add_argument("--status", action="store_true", help="print detection state and exit")
     args = p.parse_args(argv)
     if args.log_file:
@@ -1305,6 +1356,7 @@ def main(argv=None):
         cfg = load_config()
         cfg["mic_device"] = args.mic_device
         save_config(cfg)
+
 
     if args.simulate:
         watcher_mod.skydive_mic_active = lambda: True

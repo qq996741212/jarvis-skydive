@@ -245,7 +245,10 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 | `voice_lean` | `true` | Hermes 调用走精简模式：`--ignore-rules`（不注入规则/记忆/技能）+ 限定工具集 |
 | `voice_toolsets` | `terminal,file,web,computer_use` | 精简模式下启用的工具集（加上 `computer_use` 才有桌面操控） |
 | `voice_model` / `voice_provider` | `deepseek-flash` / `deepseek` | 语音指令默认用的模型与 provider（改成 `null` 就用 Hermes 默认模型）；实测 deepseek-flash 约 7 秒，megaseek 约 30–70 秒，所以快的放默认 |
-| `voice_fallback_model` / `voice_fallback_provider` | `deepseek-v4.1-flash` / `megaseek` | 主 provider 失败（key 无效、429 限速、空回复）时自动改用它重试一次 |
+| `voice_fallback_model` / `voice_fallback_provider` | `null` / `null` | Hermes 层面的第二 provider（已弃用 megaseek：实测 20 秒+）；留空即不启用 |
+| `kilo_fallback` | `true` | 主线路全挂时的免费备胎：Kilo Gateway 匿名通道（不用 key，只有 `:free` 模型） |
+| `kilo_base` | `https://api.kilo.ai/api/gateway` | Kilo Gateway 地址（匿名请求**不要**带 Authorization 头，带假 key 会 401） |
+| `kilo_models` | `["upstage/solar-mini-4-5-free", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "kilo-auto/free", "reflection/beam-contributor"]` | 备胎按顺序试的免费模型（限流 429 就换下一个） |
 | `voice_ack` | `true` | 指令交给 Hermes 的瞬间先说一句填空（“好的，先生。” / “Right away, sir.”），盖住思考时间 |
 | `voice_ack_text` | `null` | 自定义填空那句话；`null`=按语言默认 |
 | `voice_fastpack` | `true` | 本地快答包（时间/桌面/算数/备忘/开应用/天气…），命中就不走 Hermes |
@@ -271,6 +274,19 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 
 顺手修了 `voice.py` 的集流体：多条排队时不再在句子之间报 idle（徽标不闪、防止“接着说”窗口提前打开）。
 没效果的尝试：`--reasoning none/minimal` 没降延迟（4.7–6.7 秒，纯噪声）；少开工具集也没显著差别（5305→更少 token 但 API 侧命中缓存了）。
+
+### 备胎：Kilo Gateway 匿名免费通道（不用 key）
+
+主线路（deepseek 直连 / hermes）都失败时：
+
+- **聊天类**（不含动作词）：`_ask_kilo()` 走 `https://api.kilo.ai/api/gateway/chat/completions`，`stream: true`，
+  不带 Authorization 头，按 `kilo_models` 顺序试，逐句流式朗读；全挂才说“连不上大脑”。
+- **动作类**（“把音量调到…”）：Kilo 没有工具，不会假装做——直接说“执行通道出了点问题，我这会儿没法操作电脑。”
+- 实测（`--simulate-primary-fail` 把两条主线路都弄坏）：「用一句话介绍长城」→ `direct stream failed` → `kilo[upstage/solar-mini-4-5-free]: first sentence in 4.4s`；
+  「把系统音量调到百分之三十」→ `hermes failed in 2.1s` → 道歉语（已渲染成 wav 确认播出）。
+- 免费模型实测（`C:\Users\li\test_fast_free.py kilo`，15 个 `:free` 模型）：`upstage/solar-mini-4-5-free` 最稳最快（首字 1.6–5.4 秒，支持工具调用），
+  `particle-ai/particle-1:free` 单次最快但很容易 429，`kilo-auto/free` ~6 秒，推理型 nemotron/flint 只吐思考不给正文，
+  其余几个 400/429/503。免费通道额度按 IP 算、没公布数字，提示词可能被上游记录用于训练——别发敏感内容。
 
 ### 语音 API：两个 provider（deepseek 付费 / MegaSeek 免费中转）
 

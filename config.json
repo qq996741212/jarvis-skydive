@@ -26,10 +26,18 @@
   "voice_toolsets": "terminal,file,web,computer_use",
   "voice_model": "deepseek-flash",
   "voice_provider": "deepseek",
-  "voice_fallback_model": "deepseek-v4.1-flash",
-  "voice_fallback_provider": "megaseek",
+  "voice_fallback_model": null,
+  "voice_fallback_provider": null,
   "voice_ack": true,
   "voice_ack_text": null,
   "voice_direct": true,
-  "voice_direct_base": "https://api.deepseek.com"
+  "voice_direct_base": "https://api.deepseek.com",
+  "kilo_fallback": true,
+  "kilo_base": "https://api.kilo.ai/api/gateway",
+  "kilo_models": [
+    "upstage/solar-mini-4-5-free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "kilo-auto/free",
+    "reflection/beam-contributor"
+  ]
 }
