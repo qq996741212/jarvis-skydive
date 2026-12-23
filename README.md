@@ -63,9 +63,9 @@ small 模型）→ 唤醒词正则（含“假为师/加维斯/贾伟…”等�
 
 实现细节：本地类（不含天气）在 `_voice_command` 里**同步**跑 `race_answer(text, allow_network=False)`，命中就直接说、连“好的，先生。”都不播；
 天气在 Hermes 线程里异步跑（先播“好的，先生。”再报结果）。备忘/计时数据存 `work.json`。
-对 Muse 原版的三处小修：剪贴板 64 位 ctypes 签名（否则句柄被截断）、字数统计的 `\s` 正则写错、`race_answer` 加了 `allow_network` 开关。
- - 注意：Muse 的脚本把工具集写成 `terminal,file,web`（没有 `computer_use`），这里保留成了 `terminal,file,web,computer_use`，
-  否则上一版的桌面操控权限会丢；要更省可自行在 `voice_toolsets` 里去掉。
+对 Muse 原版的三处小修：剪贴板 64 位 ctypes 签名（否则句柄被截断）、字数统计的正则写错、`race_answer` 加了 `allow_network` 开关。
+注意：Muse 的脚本把 Hermes 工具集写成 `terminal,file,web`（没有 `computer_use`），这里保留成了 `terminal,file,web,computer_use`，
+否则上一版的桌面操控权限会丢；要更省可自行在 `voice_toolsets` 里去掉。
 
 - 提示词模板：`voice_prompt.txt`（`{{COMMAND}}` 是识别出的指令），改它就能改贾维斯的人设和纠错规则。
 - 安全：说出的话在本机识别，只有识别后的文字会发给 Hermes；贾维斯自己播报时麦克风自动静音，不会被自己唤醒。
