@@ -15,13 +15,19 @@
   "voice_control": true,
   "voice_followup": 10,
   "mic_device": null,
-  "wake_words": ["贾维斯", "小贾", "jarvis"],
+  "wake_words": [
+    "贾维斯",
+    "小贾",
+    "jarvis"
+  ],
   "voice_fast_answers": true,
   "voice_fastpack": true,
   "voice_lean": true,
   "voice_toolsets": "terminal,file,web,computer_use",
   "voice_model": "deepseek-flash",
   "voice_provider": "deepseek",
+  "voice_fallback_model": "deepseek-v4.1-flash",
+  "voice_fallback_provider": "megaseek",
   "voice_ack": true,
   "voice_ack_text": null
 }

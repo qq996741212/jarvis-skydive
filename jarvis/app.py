@@ -51,6 +51,9 @@ DEFAULTS = {
     "voice_toolsets": "terminal,file,web,computer_use",
     "voice_model": "deepseek-flash",
     "voice_provider": "deepseek",
+    # when the primary provider fails (bad key, 429, rate limit, slow/empty) retry once here
+    "voice_fallback_model": "deepseek-v4.1-flash",
+    "voice_fallback_provider": "megaseek",
     "voice_ack": True,
     "voice_ack_text": None,
     "voice_fastpack": True,
@@ -349,24 +352,25 @@ class JarvisApp:
             self.listener.stop()
             self.listener = None
 
-    def _ask_hermes(self, text):
-        """Run one headless Hermes turn for a spoken command and return its reply."""
+    def _hermes_args(self, prompt, provider=None, model=None):
+        """argv for one headless Hermes turn (lean call unless voice_lean is off)."""
         exe = (shutil.which("hermes")
                or str(Path.home() / "AppData/Local/hermes/bin/hermes.exe"))
-        prompt = self._voice_prompt(text)
         args = [exe, "-z", prompt]
         if self.cfg.get("voice_lean", True):
             # lean call: no rules/memory/skills injection, only the toolsets a desktop
-            # butler needs, and the same fast model this assistant runs on
+            # butler needs, and the configured voice model/provider
             args += ["--ignore-rules", "-t",
                      self.cfg.get("voice_toolsets") or "terminal,file,web,computer_use"]
-            if self.cfg.get("voice_model"):
-                args += ["-m", self.cfg["voice_model"]]
-            if self.cfg.get("voice_provider"):
-                args += ["--provider", self.cfg["voice_provider"]]
-        log(f"hermes call: {' '.join(' '.join(args[2:]).split())[:200]}")
+            if model:
+                args += ["-m", model]
+            if provider:
+                args += ["--provider", provider]
+        return args
+
+    def _run_hermes(self, args):
+        """Run one hermes subprocess -> (returncode, stdout_text, elapsed_seconds)."""
         t0 = time.time()
-        out = ""
         try:
             r = subprocess.run(args, capture_output=True, timeout=480,
                                cwd=str(Path.home()), stdin=subprocess.DEVNULL,
@@ -374,12 +378,46 @@ class JarvisApp:
             out = r.stdout.decode("utf-8", "replace").strip()
             if not out and r.returncode:
                 log(f"hermes rc={r.returncode} err={r.stderr.decode('utf-8', 'replace')[-200:]}")
+            return r.returncode, out, time.time() - t0
         except subprocess.TimeoutExpired:
             log("hermes timed out")
-            out = ""
+            return 124, "", time.time() - t0
         except Exception as exc:
             log(f"hermes failed: {exc}")
-        log(f"voice reply in {time.time() - t0:.1f}s: {out[:160]!r}")
+            return 1, "", time.time() - t0
+
+    @staticmethod
+    def _hermes_failed(rc, out):
+        """True when the turn produced no usable reply (credential/route error or empty)."""
+        if rc != 0 or not out.strip():
+            return True
+        low = out.lower()
+        return any(m in low for m in (
+            "rejected your api key", "can't be reached", "provider said:",
+            "http 401", "http 429", "invalid api key", "usage limit", "rate limit"))
+
+    def _ask_hermes(self, text):
+        """Run one headless Hermes turn for a spoken command and return its reply."""
+        prompt = self._voice_prompt(text)
+        lean = self.cfg.get("voice_lean", True)
+        provider = self.cfg.get("voice_provider") if lean else None
+        model = self.cfg.get("voice_model") if lean else None
+        args = self._hermes_args(prompt, provider, model)
+        log(f"hermes call: {' '.join(' '.join(args[2:]).split())[:200]}")
+        rc, out, dt = self._run_hermes(args)
+        fb_provider = self.cfg.get("voice_fallback_provider")
+        fb_model = self.cfg.get("voice_fallback_model")
+        if (self._hermes_failed(rc, out) and (fb_provider or fb_model)
+                and (fb_provider, fb_model) != (provider, model)):
+            log(f"hermes primary failed in {dt:.1f}s (rc={rc}); retry with fallback "
+                f"{fb_provider}/{fb_model}")
+            rc2, out2, dt2 = self._run_hermes(self._hermes_args(prompt, fb_provider, fb_model))
+            dt += dt2
+            if out2.strip() and not self._hermes_failed(rc2, out2):
+                out = out2
+            elif not out.strip():
+                out = out2
+        log(f"voice reply in {dt:.1f}s: {out[:160]!r}")
         self.q.put(("voice_reply", out))
 
     def _voice_prompt(self, text):

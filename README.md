@@ -244,7 +244,8 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 | `voice_fast_answers` | `true` | “现在几点/今天几号”等直接本地答，不走 Hermes（毫秒级） |
 | `voice_lean` | `true` | Hermes 调用走精简模式：`--ignore-rules`（不注入规则/记忆/技能）+ 限定工具集 |
 | `voice_toolsets` | `terminal,file,web,computer_use` | 精简模式下启用的工具集（加上 `computer_use` 才有桌面操控） |
-| `voice_model` / `voice_provider` | `deepseek-flash` / `deepseek` | 语音指令用的模型与 provider（改成 `null` 就用 Hermes 默认模型） |
+| `voice_model` / `voice_provider` | `deepseek-flash` / `deepseek` | 语音指令默认用的模型与 provider（改成 `null` 就用 Hermes 默认模型）；实测 deepseek-flash 约 7 秒，megaseek 约 30–70 秒，所以快的放默认 |
+| `voice_fallback_model` / `voice_fallback_provider` | `deepseek-v4.1-flash` / `megaseek` | 主 provider 失败（key 无效、429 限速、空回复）时自动改用它重试一次 |
 | `voice_ack` | `true` | 指令交给 Hermes 的瞬间先说一句填空（“好的，先生。” / “Right away, sir.”），盖住思考时间 |
 | `voice_ack_text` | `null` | 自定义填空那句话；`null`=按语言默认 |
 | `voice_fastpack` | `true` | 本地快答包（时间/桌面/算数/备忘/开应用/天气…），命中就不走 Hermes |
