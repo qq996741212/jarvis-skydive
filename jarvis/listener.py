@@ -22,8 +22,16 @@ except Exception:  # vosk missing -> voice control simply disabled
 ROOT_TARGET_RATE = 16000
 
 WAKE_RE = re.compile(
-    r"(贾|假|加|嘉|佳|家)(维|为|伟|威|微|唯|围|纬)(斯|师|思|丝|司|士|死|肆)|jarvis|javis|jarv|扎维斯|贾伟"
+    # low mic level makes Vosk drop the first syllable: "贾维斯" -> "维斯", so the
+    # leading character is optional (2-char tail "维斯/为师" still counts as wake)
+    r"(?:贾|假|加|嘉|佳|家|瓦)?(?:维|为|伟|威|微|唯|围|纬|雷)(?:斯|师|思|丝|司|士|死|肆|四)"
+    r"|贾维|假维|贾伟|贾威|小贾|阿维|贾伟斯|扎维斯"
+    r"|jarvis|javis|jarvi|jarv|jervis",
+    re.IGNORECASE,
 )
+
+# partial text worth showing in the log when it did NOT match the wake word
+_NEAR_RE = re.compile(r"[贾假加嘉佳瓦维为伟威微唯雷]")
 
 STOP_WORDS = {"安静", "别说了", "停止", "闭嘴", "停", "安静点", "不要说了", "stop", "quiet", "shutup"}
 
@@ -248,7 +256,13 @@ class Listener(threading.Thread):
     def _wake_pos(self, text):
         compacted = compact(text)
         m = WAKE_RE.search(compacted)
-        return bool(m), compacted
+        if m:
+            return True, compacted
+        for w in self.wake_words:
+            w = compact(w)
+            if w and w.lower() in compacted.lower():
+                return True, compacted
+        return False, compacted
 
     def _on_partial(self, part):
         if self._state == "idle":
@@ -257,11 +271,21 @@ class Listener(threading.Thread):
                 self._state = "armed"
                 self._deadline = time.monotonic() + 6.0
                 self.log(f"[voice-in] wake (partial): {part}")
+            elif _NEAR_RE.search(part):
+                now = time.monotonic()
+                if now - getattr(self, "_last_near_log", 0) >= 2.5:
+                    self._last_near_log = now
+                    self.log(f"[voice-in] near wake? partial: {part}")
 
     def _on_final(self, text):
         hit, _ = self._wake_pos(text)
         if self._state == "idle":
             if not hit:
+                if len(compact(text)) >= 2:
+                    now = time.monotonic()
+                    if now - getattr(self, "_last_heard_log", 0) >= 2.0:
+                        self._last_heard_log = now
+                        self.log(f"[voice-in] heard (no wake): {text}")
                 return
             self.log(f"[voice-in] wake (final): {text}")
             self._finish_utterance(hit, text)

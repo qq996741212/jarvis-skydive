@@ -341,9 +341,31 @@ class JarvisApp:
         self.ui.root.mainloop()
 
     # --- voice control: microphone -> Vosk -> Hermes ----------------------
+    @staticmethod
+    def _boost_mic():
+        """Push the active microphone's input gain to 100% so quiet speech still transcribes."""
+        try:
+            from pycaw.pycaw import AudioUtilities
+            for d in AudioUtilities.GetAllDevices():
+                if str(d.state) != "AudioDeviceState.Active":
+                    continue
+                name = (d.FriendlyName or "").lower()
+                if "麦克风" in name or "microphone" in name or "mic" in name:
+                    ev = d.EndpointVolume
+                    if ev:
+                        if ev.GetMute():
+                            ev.SetMute(0, None)
+                        cur = d.volume_percent or 0
+                        if cur < 99:
+                            ev.SetMasterVolumeLevelScalar(1.0, None)
+                            log(f"mic gain raised: {d.FriendlyName} {cur:.0f}% -> 100%")
+        except Exception as exc:
+            log(f"mic gain boost skipped: {exc}")
+
     def _start_listener(self):
         if self.listener is not None:
             return
+        self._boost_mic()
         try:
             from . import listener as listener_mod
         except Exception as exc:
@@ -597,7 +619,8 @@ class JarvisApp:
                     "short spoken sentences of plain English, address the user as 'sir', give the "
                     "answer first, no markdown, no lists, no emoji. Say plainly when you don't know.")
         return ("你是先生 Windows 电脑上的 AI 管家贾维斯。用一到两句中文口语回答，称呼“先生”；"
-                "先给结论再补细节；不要 Markdown、列表、表情符号（会被朗读）；不确定就直说，不编造。")
+                "先给结论再补细节；不要 Markdown、列表、表情符号（会被朗读）；不确定就直说，不编造。"
+                "用户的话来自语音识别，可能有同音错字（如“精彩极点”其实是“现在几点”），按最合理意图理解。")
 
     def _stream_chat(self, base, headers, model, system, text, label, timeout=60):
         """SSE chat completion -> speaks sentence by sentence. Returns True when any text came."""
@@ -674,7 +697,8 @@ class JarvisApp:
                       "answer first, no markdown, no lists, no emoji. Say plainly when you don't know.")
         else:
             system = ("你是先生 Windows 电脑上的 AI 管家贾维斯。用一到两句中文口语回答，称呼“先生”；"
-                      "先给结论再补细节；不要 Markdown、列表、符号；不确定就直说，不编造。")
+                      "先给结论再补细节；不要 Markdown、列表、符号；不确定就直说，不编造。"
+                      "用户的话来自语音识别，可能有同音错字，按最合理意图理解。")
         for model in models:
             log(f"kilo: trying {model}")
             if self._stream_chat(base, None, model, system, text, f"kilo[{model}]"):

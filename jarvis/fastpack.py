@@ -70,7 +70,7 @@ def _race_answer_inner(text, timeout=5, allow_network=True):
     if clean in DAILY:
         return "local", DAILY[clean]
     now = datetime.datetime.now()
-    if clean in ("现在几点", "几点了", "报时", "时间"):
+    if clean in ("现在几点", "几点了", "报时", "时间", "现在几点了", "现在极点了", "精彩极点", "现在几点了呢"):
         return "local", f"先生，现在{now.hour}点{now.minute:02d}分。"
     if clean in ("今天几号", "今天星期几", "日期", "几号"):
         return "local", f"先生，今天{now.month}月{now.day}号，星期{'一二三四五六日'[now.weekday()]}。"
