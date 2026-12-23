@@ -27,3 +27,7 @@ jarvis-test*.log
 # fast pack state
 weather_cache.json
 work.json
+
+# LAN pairing (tokens!) — never commit
+lan.json
+lan_agent_state.json

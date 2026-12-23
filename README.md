@@ -63,9 +63,47 @@ small 模型）→ 唤醒词正则（含“假为师/加维斯/贾伟…”等�
 
 实现细节：本地类（不含天气）在 `_voice_command` 里**同步**跑 `race_answer(text, allow_network=False)`，命中就直接说、连“好的，先生。”都不播；
 天气在 Hermes 线程里异步跑（先播“好的，先生。”再报结果）。备忘/计时数据存 `work.json`。
-对 Muse 原版的三处小修：剪贴板 64 位 ctypes 签名（否则句柄被截断）、字数统计的正则写错、`race_answer` 加了 `allow_network` 开关。
+对 Muse 原版的三处小修：剪贴板 64 位 ctypes 签名（否则句柄会被截断）、字数统计的正则写错、`race_answer` 加了 `allow_network` 开关。
 注意：Muse 的脚本把 Hermes 工具集写成 `terminal,file,web`（没有 `computer_use`），这里保留成了 `terminal,file,web,computer_use`，
 否则上一版的桌面操控权限会丢；要更省可自行在 `voice_toolsets` 里去掉。
+
+## 局域网：发现、唤醒、语音控制自己的其他机器（Muse v8）
+
+主电脑（本机）说：
+
+| 说法 | 作用 |
+|---|---|
+| 「扫描局域网」 | 扫本机所有 /24 网段（排除代理 TUN 的 198.18/15），填充 ARP 表并并行探测 18765 端口的 Jarvis 代理，回答“发现 N 台机器，已装代理可控制的：…” |
+| 「唤醒 shufang」 | 发 Wake-on-LAN 魔术包（9/UDP 广播），需要 lan.json 里有该机器的 MAC（扫描时会自动记下） |
+| 「让 shufang 报状态」 | 让代理回报主机名、用户、已开机时长 |
+| 「让 shufang 打开记事本 / 打开计算器 / 打开画图 / 打开任务管理器 / 打开浏览器」 | 白名单程序，代理端直接启动 |
+| 「让 shufang 锁屏」 | 代理端 `LockWorkStation()` |
+
+**其他每台自己的机器**上装一次代理（`lan_agent.py`，只依赖标准库）：
+
+```bat
+python lan_agent.py --name shufang                    :: 启动，窗口会打印 IP、令牌和要填的 lan.json 片段
+python lan_agent.py --name shufang --install-startup  :: 同时写开机自启（启动文件夹里的 JarvisLanAgent.bat）
+```
+
+它监听 `0.0.0.0:18765`：`GET /hello`（不做鉴权，供发现）→ `{"agent":"jarvis-lan","name":"shufang"}`；
+`POST /cmd` 必须带 `X-Token`，只认三种动作（`open` 白名单程序 / `lock` / `status`），**没有任意命令执行**。
+
+把代理打印的片段填进主电脑的 `lan.json`（和主程序同目录）：
+
+```json
+{"machines": {"shufang": {"ip": "192.168.1.80", "mac": "", "token": "代理窗口里那串"}}}
+```
+
+`lan.json` 和 `lan_agent_state.json` 里有令牌，已列进 `.gitignore`，**不要提交、不要发给别人**。
+实测：本机起 testbox 代理 → 「扫描局域网」报“发现 7 台机器，已装代理可控制的：testbox”；
+「让testbox 报状态」→“DESKTOP-P17B6SV（li）在线，已开机 68小时44分”；「让testbox 打开记事本」真的拉起记事本；
+无令牌/错令牌 403、未知动作和非白名单程序 400（`tests/test_lan_agent.py` 全过）。
+
+对 Muse v8 原版的修正：`arp -a` 输出是 GBK，Muse 的 `text=True` 解码直接抛 `UnicodeDecodeError`（已改成 mbcs 解码）；
+探测改为并行（原来串行每台 1 秒）；本机 IP 用 `route print -4` 默认路由接口判断（这台机器默认路由走代理 TUN 198.18.0.1，
+原来的 UDP-connect 取到的是 198.18.0.1，会扫错网段）；结果按名字去重。Muse 的 v8 脚本会把 fastpack.py 整个覆盖回旧版
+（丢掉上面三处修复），所以这里是合并而不是覆盖。
 
 - 提示词模板：`voice_prompt.txt`（`{{COMMAND}}` 是识别出的指令），改它就能改贾维斯的人设和纠错规则。
 - 安全：说出的话在本机识别，只有识别后的文字会发给 Hermes；贾维斯自己播报时麦克风自动静音，不会被自己唤醒。
@@ -199,6 +237,7 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 
 ```
 run.py                     启动入口
+lan_agent.py               LAN 代理（其他自己的机器上装：/hello 发现 + /cmd 令牌鉴权白名单）
 voice_prompt.txt           语音指令交给 Hermes 时的提示词模板（{{COMMAND}}）
 models/                    Vosk 中文模型：vosk-model-cn-0.22（大，首选）+ vosk-model-small-cn-0.22（备用）
 jarvis/app.py              主程序：状态机、托盘、HUD（说话条/徽标/提醒面板）、语音指令调度

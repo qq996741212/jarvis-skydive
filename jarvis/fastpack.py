@@ -84,6 +84,10 @@ def race_answer(text, timeout=5, allow_network=True):
     if desk:
         return "local", desk
     if allow_network:
+        lan = _lan(clean)
+        if lan:
+            return "local", lan
+    if allow_network:
         try:
             weather = _weather(clean)
         except Exception:
@@ -447,4 +451,176 @@ def _work(raw, clean):
         notes = [n["text"] for n in d["notes"][-3:]]
         return (f"先生，今天记了{len(d['notes'])}条备忘，待办还剩{len(d['todos'])}项。"
                 + ("最近记的是：" + "；".join(notes) + "。" if notes else ""))
+    return None
+
+
+# --- LAN: discover own machines, wake, voice-control paired agents ---
+_LAN = Path(__file__).parent.parent / "lan.json"
+
+
+def _lan_data():
+    try:
+        return json.loads(_LAN.read_text(encoding="utf-8"))
+    except Exception:
+        return {"machines": {}}
+
+
+def _lan_save(d):
+    try:
+        _LAN.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _arp_table():
+    out = {}
+    try:
+        raw = subprocess.run(["arp", "-a"], capture_output=True, timeout=8).stdout or b""
+    except Exception:
+        return out
+    # arp.exe prints in the console code page (GBK here): decode as mbcs, fall back gracefully
+    try:
+        text = raw.decode("mbcs", "replace")
+    except Exception:
+        text = raw.decode("utf-8", "replace")
+    for ip, mac in re.findall(r"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F-]{17})", text):
+        if not ip.endswith(".255") and not ip.startswith(("224.", "239.")):
+            out[ip] = mac.replace("-", ":").lower()
+    return out
+
+
+def _probe_agents(ips, timeout=1.0):
+    """Ask every IP in parallel whether a Jarvis LAN agent is listening."""
+    found = {}
+    if not ips:
+        return found
+
+    def probe(ip):
+        try:
+            d = _get(f"http://{ip}:18765/hello", timeout=timeout)
+            if d.get("agent") == "jarvis-lan":
+                found[ip] = d.get("name", ip)
+        except Exception:
+            pass
+
+    try:
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, len(ips))) as pool:
+            list(pool.map(probe, ips))
+    except Exception:
+        for ip in ips:
+            probe(ip)
+    return found
+
+
+def _route_default_ip():
+    """Interface IP of the default route (route print: dest mask gateway interface metric),
+    skipping proxy/TUN routes in 198.18/15."""
+    try:
+        raw = subprocess.run(["route", "print", "-4"], capture_output=True, timeout=5).stdout or b""
+    except Exception:
+        return ""
+    try:
+        text = raw.decode("mbcs", "replace")
+    except Exception:
+        text = raw.decode("utf-8", "replace")
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0] == "0.0.0.0" and parts[1] == "0.0.0.0":
+            iface = parts[3] if parts[3].count(".") == 3 else parts[-2]
+            if iface and not iface.startswith(("198.18.", "127.")):
+                return iface
+    return ""
+
+
+def _own_ips():
+    """All IPv4 addresses of this PC (default-route LAN interface first), no proxy/TUN ones."""
+    ips = []
+    first = _route_default_ip()
+    if first:
+        ips.append(first)
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if ip not in ips:
+                ips.append(ip)
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip not in ips:
+            ips.append(ip)
+    except Exception:
+        pass
+    return [ip for ip in ips
+            if not ip.startswith(("127.", "169.254.")) and not ip.startswith("198.18.")]
+
+
+def _subnet_sweep():
+    """Kick the ARP cache for every address in each of this PC's /24s so live hosts show up."""
+    own = _own_ips()
+    if not own:
+        return set()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+        for ip in own:
+            base = ".".join(ip.split(".")[:3])
+            for i in range(1, 255):
+                try:
+                    u.sendto(b"", (f"{base}.{i}", 9))
+                except Exception:
+                    pass
+    time.sleep(0.8)
+    return set(own)
+
+
+def _lan(clean):
+    d = _lan_data()
+    if clean in ("扫描局域网", "局域网有什么机器", "局域网机器", "看看局域网"):
+        own = _subnet_sweep()
+        arp = _arp_table()
+        for ip in own:
+            arp.pop(ip, None)
+        agents = _probe_agents(list(arp) + list(own))  # own PC too: an agent may run right here
+        for ip, name in agents.items():
+            m = d["machines"].setdefault(name, {})
+            m.update(ip=ip, mac=arp.get(ip, m.get("mac", "")))
+        for ip, mac in arp.items():
+            d["machines"].setdefault(ip, {}).update(ip=ip, mac=mac)
+        _lan_save(d)
+        names = "、".join(dict.fromkeys(agents.values())) if agents else "无已配对代理"
+        return (f"先生，局域网发现{len(arp)}台机器，已装代理可控制的：{names}。"
+                "其余机器只能唤醒，装上代理才能语音控制。")
+    m = re.match(r"^唤醒(.+)$", clean)
+    if m:
+        name = m.group(1)
+        mac = d["machines"].get(name, {}).get("mac", "")
+        if not mac:
+            return f"先生，还不知道{name}的网卡地址，先扫描局域网或配对一次。"
+        raw = bytes.fromhex(mac.replace(":", ""))
+        packet = b"\xff" * 6 + raw * 16
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.sendto(packet, ("255.255.255.255", 9))
+        return f"先生，已向{name}发送唤醒信号。"
+    m = re.match(r"^让(.+?)(打开记事本|打开计算器|打开画图|打开任务管理器|打开浏览器|锁屏|报状态)$", clean)
+    if m:
+        name, act = m.group(1), m.group(2)
+        info = d["machines"].get(name, {})
+        if not info.get("ip") or not info.get("token"):
+            return f"先生，{name}还没配对。先在它上面装代理，再把它的IP和令牌填进lan.json。"
+        payload = ({"action": "lock"} if act == "锁屏" else
+                   {"action": "status"} if act == "报状态" else
+                   {"action": "open", "app": act[2:]})
+        try:
+            req = urllib.request.Request(
+                f"http://{info['ip']}:18765/cmd",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json", "X-Token": info["token"]})
+            with urllib.request.urlopen(req, timeout=4) as r:
+                resp = json.load(r)
+            return f"先生，{resp.get('msg', '已执行')}。"
+        except Exception:
+            return f"先生，联系不上{name}，它可能关机或代理没开。"
     return None
