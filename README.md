@@ -1,10 +1,9 @@
 # Jarvis · Skydive (Windows)
 
-先生，这是您的贾维斯系统：为 OpenAI **Skydive**（ChatGPT 桌面版的电脑操控功能）套上贾维斯外壳，全程待命、开口说话、提醒空闲、自动收手。
+这是您的独立语音助手程序：风格上致敬贾维斯，全程待命、开口说话、提醒空闲、自动收手。
 **直接对我说话即可**：常开麦克风 → 本地 Vosk 识别 → 唤醒词"贾维斯" → 指令交给本机 Hermes 智能体（带工具）操作电脑 → 我来语音回报。
 
-设计思路参照 macOS 开源项目 [plazatm/skydive-jarvis-voice](https://github.com/plazatm/skydive-jarvis-voice)（MIT，
-本地副本在 `reference/`），移植到 Windows 并加入中文语音与语音控制。
+本程序为独立开发，仅在人设风格上参考了贾维斯的经典形象，不隶属于 OpenAI、ChatGPT 或任何其他程序。
 
 ## 我能做什么
 
