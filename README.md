@@ -3,7 +3,7 @@
 给 OpenAI **Skydive**（ChatGPT 桌面版里的电脑操控功能）加一个“贾维斯”外壳：说话、待命、提醒、自动收手。
 **并且可以直接对它说话**：常开麦克风 → 本地 Vosk 识别 → 唤醒词“贾维斯” → 指令交给本机 Hermes 智能体（带工具）去操作电脑 → 语音回报。
 
-思路和大量细节来自 macOS 开源项目 [plazatm/skydive-jarvis-voice](https://github.com/plazatm/skydive-jarvis-voice)（MIT，
+思路和大量细节参照 macOS 开源项目 [plazatm/skydive-jarvis-voice](https://github.com/plazatm/skydive-jarvis-voice)（MIT，
 本地副本在 `reference/`），移植到 Windows 并补上中文语音与语音控制。
 
 ## 它做什么
