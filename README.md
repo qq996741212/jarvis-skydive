@@ -33,7 +33,7 @@ small 模型）→ 唤醒词正则（含“假为师/加维斯/贾伟…”等�
 其余用 `hermes -z <prompt> --ignore-rules -t terminal,file,web,computer_use -m deepseek-flash --provider deepseek`
 无头跑一轮 Hermes → 我先显示 `◆ 正在处理，先生…` 徽标 → 再朗读（语速 `+8%`）。
 
-速度与对齐（v2，按 Muse 的升级建议做的）：
+速度与对齐（v2）：
 - `voice_prompt.txt` 换成“和先生的另一个助手对齐”的思维规矩：短指令直接做完先给结果、先核实再下结论、不编造、速度优先、
   花钱/删除/对外发送先确认、被纠正一句话承认立刻重做；同时保留桌面操控（`computer_use`）与安全边界。
 - Hermes 调用精简：`--ignore-rules` 跳过 AGENTS.md/记忆/技能注入，工具集限定为终端/文件/网页/桌面，模型用和本助手相同的
@@ -43,7 +43,7 @@ small 模型）→ 唤醒词正则（含“假为师/加维斯/贾伟…”等�
 - 即时应答音：指令进入 Hermes 的瞬间立刻播“好的，先生。”（英文 “Right away, sir.”），语音启动时已预渲染，1.9 秒的填空音
   播完若 Hermes 还在忙，徽标自动切回 `◆ 正在处理，先生…`；`voice_ack` 可关，`voice_ack_text` 可换台词。
 
-## 本地快答包（Fast Pack，`jarvis/fastpack.py`，按 Muse v7 脚本）
+## 本地快答包（Fast Pack，`jarvis/fastpack.py`）
 
 不用网络、不用模型、毫秒级回答，命中的直接说，没命中的才走 Hermes（`voice_fastpack` 可关）：
 
@@ -62,11 +62,10 @@ small 模型）→ 唤醒词正则（含“假为师/加维斯/贾伟…”等�
 
 实现细节：本地类（不含天气）在 `_voice_command` 里**同步**跑 `race_answer(text, allow_network=False)`，命中就直接说、连“好的，先生。”都不播；
 天气在 Hermes 线程里异步跑（先播“好的，先生。”再报结果）。备忘/计时数据存 `work.json`。
-对 Muse 原版的三处小修：剪贴板 64 位 ctypes 签名（否则句柄会被截断）、字数统计的正则写错、`race_answer` 加了 `allow_network` 开关。
-注意：Muse 的脚本把 Hermes 工具集写成 `terminal,file,web`（没有 `computer_use`），这里保留成了 `terminal,file,web,computer_use`，
+注意：脚本把 Hermes 工具集写成 `terminal,file,web`（没有 `computer_use`），这里保留成了 `terminal,file,web,computer_use`，
 否则上一版的桌面操控权限会丢；要更省可自行在 `voice_toolsets` 里去掉。
 
-## 局域网：发现、唤醒、语音控制自己的其他机器（Muse v8）
+## 局域网：发现、唤醒、语音控制自己的其他机器
 
 主电脑（本机）说：
 
@@ -99,7 +98,7 @@ python lan_agent.py --name shufang --install-startup  :: 同时写开机自启�
 「让testbox 报状态」→“DESKTOP-P17B6SV（li）在线，已开机 68小时44分”；「让testbox 打开记事本」真的拉起记事本；
 无令牌/错令牌 403、未知动作和非白名单程序 400（`tests/test_lan_agent.py` 全过）。
 
-### v10：按名字/服务分类 + 走正规通道连接（Muse v10）
+### v10：按名字/服务分类 + 走正规通道连接
 
 | 说法 | 作用 |
 |---|---|
@@ -112,13 +111,13 @@ python lan_agent.py --name shufang --install-startup  :: 同时写开机自启�
 `连接testbox` → 走代理报状态成功；`连接不存在机器` → “还没发现不存在机器，先说扫描并分类”。
 这两条要扫网（约 7 秒），所以和扫描一样走异步路径（先“好的，先生。”再报结果），不卡 UI。
 
-对 Muse v10 原版的修正：同样把 `net use` 的 `text=True` 去掉（中文 Windows 输出是 GBK，会抛 UnicodeDecodeError）；
+同样把 `net use` 的 `text=True` 去掉（中文 Windows 输出是 GBK，会抛 UnicodeDecodeError）；
 分类/连接也改用本机扫网助手（扫默认路由的那个 /24、排除代理 TUN，且把本机 IP 一并探测）；
 端口探测每个主机内部并行（原来每台串行 11 个端口，每个 0.4 秒）；`连接` 分支对已配对代理改为“有令牌即可”；
 「扫描并连接」的“已连接”措辞改成“可直接连上”（原来把“管理网页可达”也叫已连接，不准确）；
 本机有多张虚拟网卡（10.222.222.1 等）时只取默认路由那张，避免同一个代理被报两遍。
 
-### v11：本地自我进化（Muse v11）
+### v11：本地自我进化
 
 在本机学，只存 `evolve.json`，不出网：
 
@@ -134,7 +133,7 @@ python lan_agent.py --name shufang --install-startup  :: 同时写开机自启�
 `{"enabled": true, "aliases": {"看时间": "现在几点"}}`；再说「看时间」→ “先生，现在18点16分。”；「进化报告」→
 “自我进化开，学会1个你的说法。最常用：现在几点(1次)”；「忘记看时间」后再问「看时间」→ 不再本地答（回落 Hermes）。
 别名指向联网动作（如“找人”→ 扫描局域网）也验证过：同步路径返回 None → 异步路径解析别名后执行并答出扫描结果。
-对 Muse 原版的修正：我整份覆盖会退回旧版且丢了 `allow_network`；这里是合并——原 `race_answer` 改名 `_race_answer_inner`，
+我整份覆盖会退回旧版且丢了 `allow_network`；这里是合并——原 `race_answer` 改名 `_race_answer_inner`，
 新的 `race_answer(text, timeout, allow_network)` 保留学习逻辑并把 `allow_network` 传下去。`evolve.json` 已加进 `.gitignore`。
 
 对 Muse v8 原版的修正：`arp -a` 输出是 GBK，Muse 的 `text=True` 解码直接抛 `UnicodeDecodeError`（已改成 mbcs 解码）；
@@ -288,9 +287,9 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 - 登录自启：启动文件夹里的 `JarvisBrain-Ollama.lnk` 隐藏运行 `ollama serve`；用户 PATH 已加 `C:\Users\li\jarvis-brain\tools\ollama`。
 - 底座 Qwen/Qwen3-1.7B 是 Apache-2.0，署名见 `C:\Users\li\jarvis-brain\NOTICE.md`。
 
-### v13（Muse 脚本）合并说明：快答包不换，只取速度补丁
+### v13 合并说明：快答包不换，只取速度补丁
 
-Muse 的 v13 自带一份 `fastpack.py`（754 行、31.6 KB，base64 内嵌）。逐行对比后我比我们的**更旧**：没有
+脚本自带一份 `fastpack.py`（754 行、31.6 KB，base64 内嵌）。逐行对比后比我们的**更旧**：没有
 `allow_network`、没有 mbcs 解码 `arp -a`、没有剪贴板 ctypes 严格原型、没有局域网 `_discover/_subnet_sweep`
 和「扫描并连接」，时间分支也没收同音字。所以**不覆盖**，我们的 `jarvis/fastpack.py`（338 字节数据包）原样保留。
 
