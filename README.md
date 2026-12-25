@@ -1,38 +1,38 @@
 # Jarvis · Skydive (Windows)
 
-给 OpenAI **Skydive**（ChatGPT 桌面版里的电脑操控功能）加一个“贾维斯”外壳：说话、待命、提醒、自动收手。
-**并且可以直接对它说话**：常开麦克风 → 本地 Vosk 识别 → 唤醒词“贾维斯” → 指令交给本机 Hermes 智能体（带工具）去操作电脑 → 语音回报。
+先生，这是您的贾维斯系统：为 OpenAI **Skydive**（ChatGPT 桌面版的电脑操控功能）套上贾维斯外壳，全程待命、开口说话、提醒空闲、自动收手。
+**直接对我说话即可**：常开麦克风 → 本地 Vosk 识别 → 唤醒词"贾维斯" → 指令交给本机 Hermes 智能体（带工具）操作电脑 → 我来语音回报。
 
-思路和大量细节参照 macOS 开源项目 [plazatm/skydive-jarvis-voice](https://github.com/plazatm/skydive-jarvis-voice)（MIT，
-本地副本在 `reference/`），移植到 Windows 并补上中文语音与语音控制。
+设计思路参照 macOS 开源项目 [plazatm/skydive-jarvis-voice](https://github.com/plazatm/skydive-jarvis-voice)（MIT，
+本地副本在 `reference/`），移植到 Windows 并加入中文语音与语音控制。
 
-## 它做什么
+## 我能做什么
 
 | 能力 | 做法 |
 |---|---|
-| **让 Skydive 开口** | 说 `Ctrl+Alt+J` 唤出左下角 **JARVIS 说话条**，打字回车 → 本机播放神经语音（英文 `en-GB-RyanNeural`，中文 `zh-CN-YunyangNeural`，自动按内容选） |
-| **不抢话** | 多条排队，逐条完整播放；说话时底部显示 `● JARVIS SPEAKING`，有排队时显示 `(+n)`；`Ctrl+Alt+.` 或点徽标立刻停 |
-| **焦点不留痕** | 说话条关闭后把焦点还给原来的窗口；开着不输入 **20 秒自动收起**；焦点被别人抢走（点了别的窗口）时立即收起，不会留一个打不进字的空条 |
-| **问候** | 检测到 `Skydive.exe` 启动（还在连接、麦克风未开）时问候一次：“晚上好，先生。” 问候语音启动时预渲染，秒出 |
-| **空闲提醒** | Skydive 在聆听但你离开键鼠超过 `remind_after`（默认 5 分钟）→ 右上角弹出提醒面板：**停止 Skydive** / **继续聆听**（后者静默 15 分钟），并念一句“Skydive 还在听，先生。” |
-| **自动停止** | Skydive 闲着 **且** 你离开超过 `stop_after`（默认 10 分钟）→ 倒计时 30 秒（你一动键鼠就取消）→ 停止。**每次聆听只自动尝试一次** |
-| **安全停止** | 先把 Skydive 窗口提到前台并**确认焦点在它身上**才按 `Esc`，等 0.25 秒再确认、再按 `Esc`；最多等 3 秒确认麦克风释放，然后把焦点还回去。焦点不对就放弃，绝不把 Esc 发到别的程序 |
-| **托盘** | 说话、停止、重播、声音选择、语言、提醒/自动停止开关、说话条位置（左下/右下/顶部居中） |
-| **单实例** | 已有副本在跑时再启动直接退出 |
+| **说话条控制** | 按 `Ctrl+Alt+J` 唤出左下角 **JARVIS 说话条**，输入后回车 → 我用本机神经语音回报（英文 `en-GB-RyanNeural`，中文 `zh-CN-YunyangNeural`，自动按内容选） |
+| **不打断您** | 我会排队处理多条指令，逐条完整播放；说话时底部显示 `● JARVIS SPEAKING`，排队中显示 `(+n)`；按 `Ctrl+Alt+.` 或点击徽标立刻停 |
+| **焦点保护** | 说话条关闭后立即把焦点还给原窗口；空闲 20 秒自动收起；焦点转移时立刻收起，绝不留下打不进字的空条 |
+| **问候提醒** | 检测到 `Skydive.exe` 启动时，我先问候一句："晚上好，先生。" 问候语音预渲染，秒出 |
+| **空闲提醒** | 我在聆听但您离开键鼠超过 `remind_after`（默认 5 分钟）→ 右上角弹出提醒面板：**停止聆听** / **继续聆听**（后者静默 15 分钟），并念一句"贾维斯还在听，先生。" |
+| **自动休眠** | 我空闲且您离开超过 `stop_after`（默认 10 分钟）→ 倒计时 30 秒（您一动键鼠就取消）→ 自动停止。每次聆听只尝试一次 |
+| **安全停止** | 先把 Skydive 窗口提到前台并确认焦点在我身上才按 `Esc`，等 0.25 秒再确认再按；最多等 3 秒确认麦克风释放，然后把焦点还回去。焦点不对就放弃，绝不把 Esc 发到别的程序 |
+| **系统托盘** | 说话、停止、重播、声音选择、语言切换、提醒/自动停止开关、说话条位置（左下/右下/顶部居中） |
+| **单实例运行** | 已有副本在跑时再启动会自动退出 |
 
-## 语音控制：直接对它说话
+## 语音控制：直接对我说话
 
-唤醒词 **“贾维斯”**（也认“小贾”“jarvis”和常见误识别），然后直接说指令：
+唤醒词 **“贾维斯”**（也认“小贾”“jarvis”和常见误识别），然后直接对我说指令：
 
 - 「贾维斯，现在几点了」——一句话说完（唤醒词+指令）
-- 「贾维斯」→ 它答“在，先生。” → 10 秒内说「打开记事本」
+- 「贾维斯」→ 我答“在，先生。” → 10 秒内说「打开记事本」
 - 每次回答后还有 10 秒“接着说”的窗口（像小爱同学），不用再喊唤醒词
 - 说「安静」「别说话」立刻停掉正在播报的语音
 
 链路：麦克风(WDM-KS 独占) → 16 kHz 重采样 → 本地 Vosk 中文模型（`models/vosk-model-cn-0.22`，1.3 GB，优先；缺失则退到
 small 模型）→ 唤醒词正则（含“假为师/加维斯/贾伟…”等误识别写法）→ 指令文本 → “现在几点/今天几号”这类直接本机回答；
 其余用 `hermes -z <prompt> --ignore-rules -t terminal,file,web,computer_use -m deepseek-flash --provider deepseek`
-无头跑一轮 Hermes → 回复先显示 `◆ 正在处理，先生…` 徽标 → 再朗读（语速 `+8%`）。
+无头跑一轮 Hermes → 我先显示 `◆ 正在处理，先生…` 徽标 → 再朗读（语速 `+8%`）。
 
 速度与对齐（v2，按 Muse 的升级建议做的）：
 - `voice_prompt.txt` 换成“和先生的另一个助手对齐”的思维规矩：短指令直接做完先给结果、先核实再下结论、不编造、速度优先、
@@ -86,7 +86,7 @@ python lan_agent.py --name shufang                    :: 启动，窗口会打�
 python lan_agent.py --name shufang --install-startup  :: 同时写开机自启（启动文件夹里的 JarvisLanAgent.bat）
 ```
 
-它监听 `0.0.0.0:18765`：`GET /hello`（不做鉴权，供发现）→ `{"agent":"jarvis-lan","name":"shufang"}`；
+我监听 `0.0.0.0:18765`：`GET /hello`（不做鉴权，供发现）→ `{"agent":"jarvis-lan","name":"shufang"}`；
 `POST /cmd` 必须带 `X-Token`，只认三种动作（`open` 白名单程序 / `lock` / `status`），**没有任意命令执行**。
 
 把代理打印的片段填进主电脑的 `lan.json`（和主程序同目录）：
@@ -105,7 +105,7 @@ python lan_agent.py --name shufang --install-startup  :: 同时写开机自启�
 | 说法 | 作用 |
 |---|---|
 | 「分类局域网」/「扫描并分类」 | 扫 ARP + 反查主机名 + 并行探 11 个常见端口（18765 代理、3389 远程桌面、445 共享、22 SSH、80/443 网页、9100 打印、5000/5001 NAS、32400 媒体、554 摄像头），归类成 打印机 / NAS / 服务器 / 游戏机 / 电视盒子 / 手机平板 / 路由器 / 摄像头 / 办公电脑 / 未知设备，存进 `lan.json` |
-| 「连接 xxx」 | 有配对令牌的走代理报状态；3389 开 `mstsc` 远程桌面（账号密码用它自己的，不破解）；445 开 `\\ip` 文件共享；80/443/5000 开管理网页；都没有就直说没有正规通道 |
+| 「连接 xxx」 | 有配对令牌的走代理报状态；3389 开 `mstsc` 远程桌面（账号密码用我自己的，不破解）；445 开 `\\ip` 文件共享；80/443/5000 开管理网页；都没有就直说没有正规通道 |
 | 「扫描并连接」 | 扫全网并逐个尝试上述通道，回报“可直接连上的 N 台：…；待处理 M 台：…” |
 
 实测（本机 192.168.1.2/24，10 台邻居）：`分类局域网` 6.8 秒 → “局域网共 11 台，已按名称和服务分类…”；
@@ -128,14 +128,14 @@ python lan_agent.py --name shufang --install-startup  :: 同时写开机自启�
 | 「以后我说 xxx 就是 yyy」 | 记成别名，之后说 xxx 直接按 yyy 办（本机秒答） |
 | 「忘记 xxx」 | 删掉这个别名 |
 | 「把 xxx 归为 电视 类」 | 改 `lan.json` 里该机器的分类，以后扫描按这个算 |
-| 「进化报告」/「你学到了什么」 | 报开关状态、学会几个说法、最常用 3 个、还没学会本地处理的 3 个（并提示用“以后我说…就是…”教它） |
+| 「进化报告」/「你学到了什么」 | 报开关状态、学会几个说法、最常用 3 个、还没学会本地处理的 3 个（并提示用“以后我说…就是…”教我） |
 | 「开启自我进化」/「关闭自我进化」 | 开关（关掉后已学到的保留） |
 
 实测：语音说「以后我说看时间就是现在几点」→ 日志 `fastpack(local) reply via local`，`evolve.json` 写入
 `{"enabled": true, "aliases": {"看时间": "现在几点"}}`；再说「看时间」→ “先生，现在18点16分。”；「进化报告」→
 “自我进化开，学会1个你的说法。最常用：现在几点(1次)”；「忘记看时间」后再问「看时间」→ 不再本地答（回落 Hermes）。
 别名指向联网动作（如“找人”→ 扫描局域网）也验证过：同步路径返回 None → 异步路径解析别名后执行并答出扫描结果。
-对 Muse 原版的修正：它整份覆盖会退回旧版且丢了 `allow_network`；这里是合并——原 `race_answer` 改名 `_race_answer_inner`，
+对 Muse 原版的修正：我整份覆盖会退回旧版且丢了 `allow_network`；这里是合并——原 `race_answer` 改名 `_race_answer_inner`，
 新的 `race_answer(text, timeout, allow_network)` 保留学习逻辑并把 `allow_network` 传下去。`evolve.json` 已加进 `.gitignore`。
 
 对 Muse v8 原版的修正：`arp -a` 输出是 GBK，Muse 的 `text=True` 解码直接抛 `UnicodeDecodeError`（已改成 mbcs 解码）；
@@ -143,7 +143,7 @@ python lan_agent.py --name shufang --install-startup  :: 同时写开机自启�
 原来的 UDP-connect 取到的是 198.18.0.1，会扫错网段）；结果按名字去重。Muse 的 v8 脚本会把 fastpack.py 整个覆盖回旧版
 （丢掉上面三处修复），所以这里是合并而不是覆盖。
 
-- 提示词模板：`voice_prompt.txt`（`{{COMMAND}}` 是识别出的指令），改它就能改贾维斯的人设和纠错规则。
+- 提示词模板：`voice_prompt.txt`（`{{COMMAND}}` 是识别出的指令），改我就能改贾维斯的人设和纠错规则。
 - 安全：说出的话在本机识别，只有识别后的文字会发给 Hermes；贾维斯自己播报时麦克风自动静音，不会被自己唤醒。
 - 本机注意事项：这台机器的麦克风只有 **WDM-KS 内核流** 能出数据（MME/DS/WASAPI 全是 0 回调），所以程序启动时会自动
   探测可用设备并把序号写进日志；WDM-KS 是独占打开——**贾维斯开着语音控制时别的软件可能用不了麦克风**，可在托盘里
@@ -153,9 +153,9 @@ python lan_agent.py --name shufang --install-startup  :: 同时写开机自启�
 
 ## 桌面操控权限（和 Codex 的电脑操作一样）
 
-贾维斯不是只会开应用的“命令转发器”——它能**看屏幕、动鼠标、敲键盘**，走的是和 Codex/Skydive 同一层的电脑操控：
+贾维斯不是只会开应用的“命令转发器”——我能**看屏幕、动鼠标、敲键盘**，走的是和 Codex/Skydive 同一层的电脑操控：
 
-- 每条语音指令都会跑 `hermes -z`，它继承 Hermes 的 `cli` 工具集，其中 **`computer_use` 已启用**（cua-driver 0.76.3 在本机
+- 每条语音指令都会跑 `hermes -z`，我继承 Hermes 的 `cli` 工具集，其中 **`computer_use` 已启用**（cua-driver 0.76.3 在本机
   `AppData\Local\hermes\tools\cua-driver-0.76.3-win32-x64\`）。工具能力：截屏看屏幕、鼠标点击/拖动、键盘输入、滚动、
   切换和摆放窗口——就是 Codex 那套电脑操作。
 - 验证过：`hermes -z "用 computer_use 截屏，告诉我最前面的窗口是什么程序"` 和走语音链路 `--simulate-voice "用桌面控制
@@ -194,7 +194,7 @@ cd ..
 .venv\Scripts\pythonw.exe run.py            # 无控制台窗口
 ```
 
-还需要：ffmpeg（`PATH` 里，或 `C:\Users\<你>\AppData\Local\hermes\tools\ffmpeg-*\bin\ffmpeg.exe`）和 `hermes` CLI（语音指令交给它执行）。
+还需要：ffmpeg（`PATH` 里，或 `C:\Users\<你>\AppData\Local\hermes\tools\ffmpeg-*\bin\ffmpeg.exe`）和 `hermes` CLI（语音指令交给我执行）。
 
 开机自启：把 `run.py` 的快捷方式（目标填 `.venv\Scripts\pythonw.exe`，参数 `run.py`，起始位置本目录）放进
 `shell:startup`。
@@ -209,12 +209,12 @@ cd ..
 | `--speak "文本"` | 启动后念一句（试音） |
 | `--speak-and-exit "文本"` | 不启动界面，念完即退（探针） |
 | `--simulate` | 假装 Skydive 在聆听（UI 测试提醒流程） |
-| `--simulate-away` | 假装你离开了（配 `--simulate` 测自动停止） |
+| `--simulate-away` | 假装您离开了（配 `--simulate` 测自动停止） |
 | `--no-voice` | 本次运行关掉麦克风语音控制 |
 | `--simulate-voice "文本"` | 把文本当作说出的指令，走完整条链路（不用麦克风） |
 | `--mic-device N` | 强制指定麦克风设备序号（写进 config） |
 
-## 让 Skydive 自己用说话条
+## 让 Skydive 使用说话条
 
 在 ChatGPT → 设置 → 集成 → Skydive → 自定义指令里粘贴 `skydive-custom-instructions.md` 里的段落（中文/英文两版）。
 Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、回车；看到 `● JARVIS SPEAKING` 消失再进行下一步。
@@ -285,13 +285,13 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
   → merge → f16 GGUF 3.44 GB → Q4_K_M 1.03 GiB（1,107,414,624 字节）→ `ollama create jarvis-brain -f Modelfile`。
 - 实测：`brain[jarvis-brain]: reply in 0.08–0.17s`（热态首字 0.01–0.05s，223 token/s），`ollama ps` 100% GPU，显存 1.6 GB；冷启动加载 2.9s。
 - 人设：称呼先生、≤3 句、先结论；删除/付款/对外发送只问“确认吗”，没确认绝不说“已发送/已删除/已付款”（训练 SYSTEM 里写死了这一条，5 次采样 25/25 合规）。
-- 局限：模型不知道当前时间和天气，会编；贾维斯里时间和天气由本地快答包先答，不会问到它。
+- 局限：模型不知道当前时间和天气，会编；贾维斯里时间和天气由本地快答包先答，不会问到我。
 - 登录自启：启动文件夹里的 `JarvisBrain-Ollama.lnk` 隐藏运行 `ollama serve`；用户 PATH 已加 `C:\Users\li\jarvis-brain\tools\ollama`。
 - 底座 Qwen/Qwen3-1.7B 是 Apache-2.0，署名见 `C:\Users\li\jarvis-brain\NOTICE.md`。
 
 ### v13（Muse 脚本）合并说明：快答包不换，只取速度补丁
 
-Muse 的 v13 自带一份 `fastpack.py`（754 行、31.6 KB，base64 内嵌）。逐行对比后它比我们的**更旧**：没有
+Muse 的 v13 自带一份 `fastpack.py`（754 行、31.6 KB，base64 内嵌）。逐行对比后我比我们的**更旧**：没有
 `allow_network`、没有 mbcs 解码 `arp -a`、没有剪贴板 ctypes 严格原型、没有局域网 `_discover/_subnet_sweep`
 和「扫描并连接」，时间分支也没收同音字。所以**不覆盖**，我们的 `jarvis/fastpack.py`（338 字节数据包）原样保留。
 
@@ -346,22 +346,22 @@ Muse 的 v13 自带一份 `fastpack.py`（754 行、31.6 KB，base64 内嵌）�
 
 - **deepseek / deepseek-flash**（默认）：`DEEPSEEK_API_KEY`，实测简单问答约 7 秒。
 - **megaseek / deepseek-v4.1-flash**（备胎）：`MEGASEEK_API_KEY`（`msk-` 开头），base_url `https://api.megaseek.dev/v1`。
-  它在 Hermes 的 `config.yaml → providers.megaseek` 里已配好，key 在 `%LOCALAPPDATA%\hermes\.env`。
+  我在 Hermes 的 `config.yaml → providers.megaseek` 里已配好，key 在 `%LOCALAPPDATA%\hermes\.env`。
   - 免费档：每天 1 亿 token，**北京时间 08:00 重置**；限速 10 请求/分钟、3 并发。响应头直接带额度：
     `x-quota-limit: 100000000`、`x-quota-used`、`x-quota-remaining`、`x-quota-reset`（unix 秒，即 08:00 CST）。
   - 重新注册（key 失效时）：打开 megaseek.dev → 临时邮箱注册（密码单独设）→ 进 dashboard → 创建一个 `msk-` 开头的 key →
     填进 `%LOCALAPPDATA%\hermes\.env` 的 `MEGASEEK_API_KEY=`（行尾不要留空格），
     `hermes -z "Reply OK" --ignore-rules -t terminal -m deepseek-v4.1-flash --provider megaseek` 验证。
-  - **它是推理模型**：裸问一句 “OK” 也要 12–20 秒（`reasoning_tokens` 25–80），带管家提示词 30–70 秒，`reasoning_effort`
+  - **我是推理模型**：裸问一句 “OK” 也要 12–20 秒（`reasoning_tokens` 25–80），带管家提示词 30–70 秒，`reasoning_effort`
     调到 none/low 也降不下来多少 → 所以默认用快的 deepseek-flash，MegaSeek 当备胎。
-  - **第三方中转站，不是 DeepSeek 官方**：别传敏感内容，别买它的付费 Pass。注意 Cloudflare 会挡 Python 默认 UA
+  - **第三方中转站，不是 DeepSeek 官方**：别传敏感内容，别买我的付费 Pass。注意 Cloudflare 会挡 Python 默认 UA
     （403 `error code: 1010`），自己写请求时要带 `User-Agent`（Hermes 自带没问题）。
 
 ## 怎么判断 Skydive 的状态（以及局限）
 
 - **在聆听**：读 `HKCU\…\CapabilityAccessManager\ConsentStore\microphone`，看是否有 Skydive / OpenAI 相关进程的
   `LastUsedTimeStart` 非零且 `LastUsedTimeStop` 为零（即麦克风正被占用）。不需要任何额外权限。
-- **启动问候**：`Skydive.exe` 进程出现（它在 `OpenAI.Codex_<…>` 包目录 `app\resources\skydive\` 里）视为“正在连接”。
+- **启动问候**：`Skydive.exe` 进程出现（我在 `OpenAI.Codex_<…>` 包目录 `app\resources\skydive\` 里）视为“正在连接”。
 - **工作/空闲**：无法像 macOS 那样读 Skydive 面板，所以用**键鼠空闲时长**代替——Skydive 在操作时会注入输入、
   你操作时也会重置空闲，所以“空闲”同时意味着 Skydive 没事干。`remind_after` 同时也充当“你还在用电脑”的门槛。
 - **局限**：安静地不操作键鼠、只说话让 Skydive 干活时，可能被误判为空闲（提醒会弹，但 30 秒用户活动宽限 / 自动停止要
