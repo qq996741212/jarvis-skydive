@@ -34,3 +34,12 @@ lan_agent_state.json
 
 # self-evolution state (on-device learning)
 evolve.json
+
+# Large model files (use Git LFS)
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+hf_tools/
+jarvis-brain-hf-tools/
