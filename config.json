@@ -41,5 +41,9 @@
     "reflection/beam-contributor"
   ],
   "voice_context": true,
-  "voice_local_brain": true
+  "voice_local_brain": true,
+  "mic_auto_gain": true,
+  "mic_agc_target": 0.09,
+  "mic_agc_max": 20.0,
+  "mic_denoise": true
 }

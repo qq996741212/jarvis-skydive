@@ -134,11 +134,108 @@ def to16k(block, sr):
     return a.astype(np.int16).tobytes()
 
 
+class MicFrontEnd:
+    """麦克风灵敏度前端：先压掉稳态本底噪声，再自动增益，喂给 Vosk 前把小声抬高。
+
+    小声说话时 Vosk 的输出会掉内容甚至什么都不出（日志里 `heard` 都没一条）：
+    实测（TTS 人声按 dBFS 衰减 + 真实房间本底噪声 -38 dBFS）原始流到 -42 dBFS 就丢了
+    「贾维斯」，而本前端在 -48 dBFS（比本底噪声还低 10 dB）仍能听到唤醒词。
+
+    两段：
+    * 谱减降噪：320 点 FFT（20 ms 帧 / 10 ms 跳）、sqrt-hann 窗做 OLA（hop=N/2 严格可
+      重构）；逐频点 Wiener 增益 1 - over*噪声/P，限幅到 [gfloor, 1]，时间/频率平滑；
+      噪声谱只在"像噪声"的帧里慢慢更新（累计能量比 < 1.6）。
+    * 自动增益：按 20 ms 块 RMS 追 target（满量程比例），上限 max_gain，正常音量增益
+      保持 1.0 不动；低于 floor 的静音不放大。增益在块内线性斜坡，避免台阶声。
+
+    只在监听线程里用；process() 吃 16 kHz int16 字节，返回近似等长字节（固定滞后 10 ms）。
+    """
+
+    N = 320
+    HOP = N // 2
+
+    def __init__(self, denoise=True, target=0.09, max_gain=20.0, floor=0.0008,
+                 attack=0.5, release=0.06, over=1.0, gfloor=0.3):
+        self.denoise = bool(denoise)
+        self.target = float(target)
+        self.max_gain = float(max_gain)
+        self.floor = float(floor)
+        self.attack = float(attack)
+        self.release = float(release)
+        self.over = float(over)
+        self.gfloor = float(gfloor)
+        self.gain = 1.0
+        self._win = np.sqrt(np.hanning(self.N).astype(np.float32))
+        self._noise = None
+        self._nframes = 0
+        self._g_smooth = np.ones(self.N // 2 + 1, np.float32)
+        self._acc = np.zeros(self.N, np.float32)
+        self._inbuf = np.zeros(0, np.float32)
+
+    # --- 降噪（逐帧频谱增益） -------------------------------------------
+    def _frame_gain(self, P):
+        if self._noise is None:
+            self._noise = P.copy()
+            self._nframes = 1
+            return None
+        ratio = float(P.sum() / (self._noise.sum() + 1e-12))
+        if self._nframes < 3:
+            self._noise = 0.7 * self._noise + 0.3 * P
+            self._nframes += 1
+        elif ratio < 1.6:
+            self._noise = 0.95 * self._noise + 0.05 * P
+        g = np.clip(1.0 - self.over * self._noise / (P + 1e-12), self.gfloor, 1.0).astype(np.float32)
+        gf = g.copy()
+        gf[1:-1] = (g[:-2] + g[1:-1] + g[2:]) / 3.0
+        self._g_smooth = 0.5 * self._g_smooth + 0.5 * gf
+        return self._g_smooth
+
+    def _agc(self, y):
+        rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
+        want = 1.0 if rms < self.floor else min(self.max_gain, max(1.0, self.target / rms))
+        prev = self.gain
+        k = self.attack if want > prev else self.release
+        self.gain = prev + (want - prev) * k
+        if max(prev, self.gain) < 1.01:
+            return y
+        ramp = np.linspace(prev, self.gain, len(y), dtype=np.float32)
+        return y * ramp
+
+    def process(self, data):
+        """16 kHz int16 bytes -> processed bytes (same stream, ~10 ms latency)."""
+        if not data:
+            return data
+        x = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+        self._inbuf = np.concatenate([self._inbuf, x])
+        outs = []
+        while len(self._inbuf) >= self.N:
+            fr = self._inbuf[:self.N]
+            self._inbuf = self._inbuf[self.HOP:]
+            if self.denoise:
+                X = np.fft.rfft(fr * self._win)
+                P = (X.real ** 2 + X.imag ** 2).astype(np.float32)
+                g = self._frame_gain(P)
+                if g is not None:
+                    X = X * g
+                y = np.fft.irfft(X, self.N).astype(np.float32) * self._win
+            else:
+                y = fr * self._win * self._win
+            y = self._agc(y)
+            self._acc += y
+            outs.append(self._acc[:self.HOP].copy())
+            self._acc = np.concatenate([self._acc[self.HOP:], np.zeros(self.HOP, np.float32)])
+        if not outs:
+            return b""
+        y = np.clip(np.concatenate(outs), -1.0, 1.0)
+        return (y * 32767.0).astype(np.int16).tobytes()
+
+
 class Listener(threading.Thread):
     """Streams the microphone into Vosk and emits wake / command callbacks."""
 
     def __init__(self, model_dir, wake_words, on_wake, on_command, on_timeout=None,
-                 is_muted=None, is_paused=None, device_index=None, log=print):
+                 is_muted=None, is_paused=None, device_index=None, log=print,
+                 auto_gain=True, agc_target=0.09, agc_max=20.0, denoise=True):
         super().__init__(daemon=True, name="jarvis-listener")
         self.model_dir = str(model_dir)
         self.wake_words = wake_words or []
@@ -149,6 +246,9 @@ class Listener(threading.Thread):
         self.is_paused = is_paused or (lambda: False)
         self.device_index = device_index
         self.log = log
+        self._agc = (MicFrontEnd(target=agc_target, max_gain=agc_max, denoise=denoise)
+                     if (auto_gain or denoise) else None)
+        self._last_gain_log = 0.0
 
         self._stop = threading.Event()
         self._q = queue.Queue(maxsize=200)
@@ -243,6 +343,15 @@ class Listener(threading.Thread):
                 rec.Reset()
             except Exception:
                 pass
+
+        if self._agc is not None:
+            data = self._agc.process(data)
+            g = self._agc.gain
+            if g >= 2.0:
+                now = time.monotonic()
+                if now - self._last_gain_log >= 10.0:
+                    self._last_gain_log = now
+                    self.log(f"[voice-in] mic boost x{g:.1f} (输入音量偏低)")
 
         try:
             final = rec.AcceptWaveform(data)

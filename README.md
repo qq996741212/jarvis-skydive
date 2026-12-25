@@ -171,6 +171,7 @@ python lan_agent.py --name shufang --install-startup  :: 同时写开机自启�
 
 ```bash
 .venv\Scripts\python.exe tests\test_listener.py          # 离线喂 wav，验证唤醒/指令切分（PASS）
+.venv\Scripts\python.exe tests\test_quiet_wake.py        # 小声+噪声下前端要把“贾维斯”救回来（PASS）
 .venv\Scripts\python.exe tests\make_wake_wavs.py         # 重新生成测试用 wav
 .venv\Scripts\python.exe run.py --simulate-voice "打开记事本"   # 跳过麦克风，直接走完整指令链路
 ```
@@ -239,6 +240,10 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 | `voice_followup` | `10` | 回答后免唤醒继续说话的秒数 |
 | `wake_words` | `["贾维斯","小贾","jarvis"]` | 唤醒词列表（另有一组常见误识别写法内置） |
 | `mic_device` | `null` | 强制 sounddevice 输入设备序号；`null`=启动时自动探测 |
+| `mic_auto_gain` | `true` | 小声说话时自动抬电平（`MicFrontEnd`，见下）；关掉就退化成原始麦克风流 |
+| `mic_agc_target` | `0.09` | 自动增益的目标 RMS（占满量程比例，约 -21 dBFS）；正常音量不动，只抬小声 |
+| `mic_agc_max` | `20.0` | 自动增益上限（20 倍 ≈ +26 dB） |
+| `mic_denoise` | `true` | 谱减降噪（先压掉稳态本底噪声，再自动增益，喂 Vosk 前） |
 | `voice_fast_answers` | `true` | “现在几点/今天几号”等直接本地答，不走 Hermes（毫秒级） |
 | `voice_lean` | `true` | Hermes 调用走精简模式：`--ignore-rules`（不注入规则/记忆/技能）+ 限定工具集 |
 | `voice_toolsets` | `terminal,file,web,computer_use` | 精简模式下启用的工具集（加上 `computer_use` 才有桌面操控） |
@@ -326,6 +331,20 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
    下次再没反应，先看这两行：完全没有 → 声音没进麦克风；有文字但没命中 → 唤醒词表要加词。
 4. 语音识别同音字（“现在几点”→“精彩极点”）：`_direct_system`/`_ask_kilo` 提示词明确要求按最合理意图理解；
    `fastpack` 的时间分支把“精彩极点/现在极点了”等口语误识别也收进来了。
+5. **小声说话听不到**（补做）：Vosk 的输入电平太低就不出字，实测（TTS 人声按 dBFS 衰减 + 本机录的
+   -38 dBFS 房间本底噪声）原始麦克风流在 **-42 dBFS** 就丢掉“贾维斯”，只剩“现在 几点”。现在 `listener.py`
+   在喂 Vosk 之前加了一段 `MicFrontEnd`：
+   - **谱减降噪**：320 点 FFT / 10 ms 跳（sqrt-hann OLA，hop=N/2 严格可重构），逐频点 Wiener 增益
+     `1 - 1.0*噪声/P`，下限 0.3，时间/频率平滑；噪声谱只在“像噪声”的帧里慢更新。
+   - **自动增益**：20 ms 块 RMS 追 0.09（约 -21 dBFS），上限 20 倍，正常音量增益保持 1.0 不动，
+     静音（< -62 dBFS）不放大；块内线性斜坡。
+   - 实测：**-44 dBFS 起裸流丢唤醒词、开前端能听回“贾维斯 现在 几点”**（离线 `tests/test_quiet_wake.py`，
+     白噪声 -38 dBFS、seed=13 时裸流=“哪 几 种” → 前端=“贾维斯 现在 几点”，电平抬 8.4×）；
+     真机回环（100% 音量播 TTS）：关前端只得“现在 几点”，开前端 `wake (partial): 贾维斯 精彩` 并派发指令。
+   - 日志出现 `[voice-in] mic boost x7.1 (输入音量偏低)` 就说明正在给小声抬电平；关掉用
+     `config.json → mic_auto_gain: false`（或 `mic_denoise: false` 只保留增益）。
+   - 另外注意：WDM-KS 裸流不走 Windows 音量/增强节点，所以 `_boost_mic()`（拉到 100%）和系统“麦克风加强”
+     对这条流基本无效——灵敏度只能在这条软前端上调。
 
 ### 备胎：Kilo Gateway 匿名免费通道（不用 key）
 

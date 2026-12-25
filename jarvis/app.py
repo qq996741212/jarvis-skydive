@@ -47,6 +47,11 @@ DEFAULTS = {
     "voice_control": True,
     "voice_followup": 10,
     "mic_device": None,
+    # 麦克风灵敏度：软增益把说话音量偏低时的输入抬到正常电平（Vosk 太小声听不到）
+    "mic_auto_gain": True,
+    "mic_agc_target": 0.09,
+    "mic_agc_max": 20.0,
+    "mic_denoise": True,
     "voice_fast_answers": True,
     "voice_lean": True,
     "voice_toolsets": "terminal,file,web,computer_use",
@@ -386,7 +391,11 @@ class JarvisApp:
             on_timeout=lambda: self.q.put(("voice_timeout",)),
             is_muted=lambda: self.speaker.speaking or self.thinking,
             device_index=self.cfg.get("mic_device"),
-            log=log)
+            log=log,
+            auto_gain=bool(self.cfg.get("mic_auto_gain", True)),
+            agc_target=float(self.cfg.get("mic_agc_target") or 0.09),
+            agc_max=float(self.cfg.get("mic_agc_max") or 20.0),
+            denoise=bool(self.cfg.get("mic_denoise", True)))
         self.listener.start()
 
     def _stop_listener(self):
