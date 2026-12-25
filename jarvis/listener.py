@@ -348,9 +348,12 @@ class Listener(threading.Thread):
             data = self._agc.process(data)
             g = self._agc.gain
             if g >= 2.0:
+                # 只在增益档位变化、且间隔 >= 30 秒时记一行，免得刷日志
+                bucket = int(round(g * 2))
                 now = time.monotonic()
-                if now - self._last_gain_log >= 10.0:
+                if bucket != getattr(self, "_gain_bucket", 0) and now - self._last_gain_log >= 30.0:
                     self._last_gain_log = now
+                    self._gain_bucket = bucket
                     self.log(f"[voice-in] mic boost x{g:.1f} (输入音量偏低)")
 
         try:
