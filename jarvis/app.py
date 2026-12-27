@@ -57,6 +57,9 @@ DEFAULTS = {
     "mic_level": 50,
     # TTS 原始输出偏轻，统一抬多少 dB（0 = 原声；音量滑块仍然在它之上缩放）
     "speaker_gain_db": 8.0,
+    # 音乐/视频在放时把别人的音量压到这个百分比，贾维斯说完立刻还原（「声音置顶」）
+    "duck_others": True,
+    "duck_level": 22,
     "voice_fast_answers": True,
     "voice_lean": True,
     "voice_toolsets": "terminal,file,web,computer_use",
@@ -323,7 +326,9 @@ class JarvisApp:
             on_state=lambda speaking, waiting: self.q.put(("state", speaking, waiting)),
             log=log,
             volume=(float(self.cfg.get("speaker_volume", 100) or 0) / 100.0),
-            boost_db=float(self.cfg.get("speaker_gain_db", 8.0) or 0.0))
+            boost_db=float(self.cfg.get("speaker_gain_db", 8.0) or 0.0),
+            duck_others=bool(self.cfg.get("duck_others", True)),
+            duck_level=(float(self.cfg.get("duck_level", 22) or 0) / 100.0))
 
         self.watcher = watcher_mod.Watcher(
             on_tick=lambda listening, idle, running: self.q.put(("tick", listening, idle, running)),

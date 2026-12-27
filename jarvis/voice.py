@@ -6,6 +6,7 @@ by a calm Mandarin male voice (auto-detected per line).
 import asyncio
 import ctypes
 import hashlib
+import json
 import queue
 import re
 import shutil
@@ -98,11 +99,19 @@ class Speaker:
     """Serialised speech queue with stop / replay support."""
 
     def __init__(self, voice_en="en-GB-RyanNeural", voice_zh="zh-CN-YunyangNeural",
-                 rate="-4%", on_state=None, log=print, volume=1.0, boost_db=8.0):
+                 rate="-4%", on_state=None, log=print, volume=1.0, boost_db=8.0,
+                 duck_others=True, duck_level=0.22):
         self.voice_en = voice_en
         self.voice_zh = voice_zh
         self.rate = rate
         self.boost_db = float(boost_db or 0.0)   # TTS 原始输出偏轻（mean -27 dB），统一抬 +8 dB
+        # 有音乐/视频在放时把别人的音量压下去，让贾维斯的声音「置顶」
+        self.duck_others = bool(duck_others)
+        try:
+            self.duck_level = max(0.0, min(1.0, float(duck_level)))
+        except Exception:
+            self.duck_level = 0.22
+        self._ducked = {}          # pid -> 原音量
         # 播报音量 0..1（只影响 Jarvis 自己的播放，不动系统音量）；mp3 走 MCI setaudio，
         # 老缓存里的 wav 由 ffmpeg 另存一份压低过的副本。
         try:
@@ -121,6 +130,8 @@ class Speaker:
         self._open_kind = None
         self._worker = threading.Thread(target=self._run, daemon=True, name="jarvis-voice")
         self._worker.start()
+        # 上次播报中途被杀留下的压音量状态，起来就还原
+        threading.Thread(target=self._unduck, daemon=True, name="jarvis-unduck").start()
 
     # --- public API -------------------------------------------------------
     def voice_for(self, text):
@@ -173,6 +184,7 @@ class Speaker:
                 except Exception:
                     pass
                 self._device_open = False
+        self._unduck()
         if dropped:
             self.log(f"[voice] stopped; dropped {dropped} waiting")
         self._busy = False
@@ -224,10 +236,98 @@ class Speaker:
                 # stay "busy" while more sentences are queued: no idle flicker between
                 # streamed sentences, and the follow-up window only opens when all is spoken
                 if gen == self._gen and self._q.empty():
+                    self._unduck()       # 都说完了，把别人的音量放回去
                     self._busy = False
                     self._notify()
 
+    # --- 声音置顶：播报时把别人的音量压下去（音乐/视频），播完还原 -----------
+    def _com(self):
+        """worker 线程没有 COM 初始化，pycaw 会报「尚未调用 CoInitialize」。"""
+        try:
+            import comtypes
+            comtypes.CoInitialize()
+        except Exception:
+            pass
+
+    def _sessions(self):
+        self._com()
+        try:
+            from pycaw.pycaw import AudioUtilities
+        except Exception:
+            return []
+        out = []
+        for s in AudioUtilities.GetAllSessions():
+            try:
+                if not s.Process:
+                    continue
+                name = (s.Process.name() or "").lower()
+                if "python" in name:          # 自己（MCI 走 python.exe 的会话音轨）
+                    continue
+                out.append((s, name))
+            except Exception:
+                continue
+        return out
+
+    _DUCK_FILE = CACHE / "duck_state.json"
+
+    def _duck_save(self):
+        try:
+            self._DUCK_FILE.write_text(json.dumps(self._ducked), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _duck_load(self):
+        try:
+            return json.loads(self._DUCK_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def _duck(self):
+        if not self.duck_others or self._ducked:
+            return
+        try:
+            for s, name in self._sessions():
+                try:
+                    if s.State != 1:          # 只在真在出声的会话上动手
+                        continue
+                    sv = s.SimpleAudioVolume
+                    cur = float(sv.GetMasterVolume())
+                    if cur <= self.duck_level + 0.01:
+                        continue
+                    sv.SetMasterVolume(self.duck_level, None)
+                    self._ducked[s.ProcessId] = cur
+                except Exception:
+                    continue
+            if self._ducked:
+                self._duck_save()        # 万一播到一半被杀，下次启动能还原
+                self.log(f"[voice] ducked {len(self._ducked)} session(s) to {int(self.duck_level * 100)}%")
+        except Exception as exc:
+            self.log(f"[voice] duck failed: {exc}")
+
+    def _unduck(self):
+        if not self._ducked:
+            self._ducked = self._duck_load()   # 上次没还原的残留
+        if not self._ducked:
+            return
+        try:
+            for s, name in self._sessions():
+                try:
+                    old = self._ducked.get(s.ProcessId)
+                    if old is not None:
+                        s.SimpleAudioVolume.SetMasterVolume(float(old), None)
+                except Exception:
+                    continue
+            self.log(f"[voice] restored {len(self._ducked)} session(s)")
+        except Exception as exc:
+            self.log(f"[voice] unduck failed: {exc}")
+        self._ducked = {}
+        try:
+            self._DUCK_FILE.unlink()
+        except Exception:
+            pass
+
     def _play(self, wav, gen):
+        self._duck()                     # 开口前先把音乐/视频压下去
         with self._mci_lock:
             try:
                 mci("close jarvis")
