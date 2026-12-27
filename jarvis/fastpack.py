@@ -48,6 +48,63 @@ def brain_answer(text, timeout=15, system=None, model=None):
         return None
 
 
+# --- 打开程序时「已经开着」就切到前台 ---------------------------------------------
+# 以前「打开音乐」只是 os.startfile(.lnk)：网易云已在托盘/后台时什么都不发生，
+# 却还回一句「已打开」。现在先看进程在不在，在就把它的主窗口拎到前面。
+_PROC_ALIASES = {
+    "音乐": ("cloudmusic.exe", "qqmusic.exe", "kugou.exe", "spotify.exe"),
+    "网易云": ("cloudmusic.exe",), "网易云音乐": ("cloudmusic.exe",),
+    "抖音": ("douyin.exe",), "微信": ("weixin.exe",), "qq": ("qq.exe",),
+    "浏览器": ("msedge.exe", "chrome.exe", "firefox.exe"),
+    "记事本": ("notepad.exe",), "计算器": ("calculatorapp.exe", "calc.exe"),
+    "终端": ("windowsterminal.exe", "wt.exe"), "vscode": ("code.exe",),
+    "bilibili": ("bilibili.exe",), "哔哩哔哩": ("bilibili.exe",),
+    "钉钉": ("dingtalk.exe",), "飞书": ("feishu.exe",), "企业微信": ("wxwork.exe",),
+}
+
+
+def _bring_window(proc_names, title_kw=None):
+    """把已在运行的这些进程的主窗口调到前台；没找到返回 False。"""
+    try:
+        from . import winutil
+    except Exception:
+        return False
+    for pname in proc_names or ():
+        for pid in winutil.find_pids(pname):
+            ws = winutil.visible_windows(pid)
+            for hwnd, _area, _w, _h in ws[:1]:
+                if winutil.force_foreground(hwnd):
+                    return True
+    if title_kw:
+        try:
+            import ctypes
+            from ctypes import wintypes
+            u = ctypes.windll.user32
+            proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            hit = []
+
+            def _cb(hwnd, lp):
+                if not u.IsWindowVisible(hwnd):
+                    return True
+                buf = ctypes.create_unicode_buffer(256)
+                u.GetWindowTextW(hwnd, buf, 256)
+                if title_kw and title_kw in buf.value:
+                    hit.append(hwnd)
+                    return False
+                return True
+
+            u.EnumWindows(proc_t(_cb), 0)
+            if hit and winutil.force_foreground(hit[0]):
+                return True
+        except Exception:
+            return False
+    return False
+
+
+def _proc_names_for(label):
+    return _PROC_ALIASES.get((label or "").strip().lower(), ())
+
+
 def _app_path(name):
     """Resolve a program through the registry App Paths (works for most installed apps)."""
     try:
@@ -132,7 +189,12 @@ def _race_answer_inner(text, timeout=5, allow_network=True):
     if clean in DAILY:
         return "local", DAILY[clean]
     now = datetime.datetime.now()
-    if clean in ("现在几点", "几点了", "报时", "时间", "现在几点了", "现在极点了", "精彩极点", "现在几点了呢"):
+    # 语音里「打开音乐」常被听成「音乐」「那个音乐」「放首歌」——都算放音乐
+    if clean in ("音乐", "放音乐", "听音乐", "来点音乐", "放首歌", "来首歌", "听歌", "来点歌",
+                 "放点音乐", "那个音乐") or (len(clean) <= 6 and clean.endswith("音乐")):
+        clean = "打开音乐"
+    if clean in ("现在几点", "几点了", "报时", "时间", "现在几点了", "现在极点了", "精彩极点", "现在几点了呢",
+                 "现在几点钟", "什么时间", "现在什么时间", "几点了呀", "竞赛", "现在几点了呀"):
         return "local", f"先生，现在{now.hour}点{now.minute:02d}分。"
     if clean in ("今天几号", "今天星期几", "日期", "几号"):
         return "local", f"先生，今天{now.month}月{now.day}号，星期{'一二三四五六日'[now.weekday()]}。"
@@ -485,6 +547,10 @@ def _work(raw, clean):
                    "桌面文件夹": _desktop(), "下载": home / "Downloads",
                    "文档": home / "Documents", "桌面": _desktop()}
         try:
+            # 已经开着就先切到前台：不然「打开音乐」只是往托盘里的网易云再发一次启动，等于没反应
+            procs = _proc_names_for(target)
+            if procs and _bring_window(procs, target):
+                return f"先生，{target}已开着，给您切到前面了。"
             if target.lower() in apps:
                 cmd = apps[target.lower()]
                 if cmd.endswith(":"):
@@ -514,6 +580,9 @@ def _work(raw, clean):
                     break
             if hits:
                 os.startfile(str(hits[0]))
+                # 让刚启动的程序窗口（如果马上就出现了）到前面，别只留一句口头承诺
+                time.sleep(0.8)
+                _bring_window(_proc_names_for(hits[0].stem), hits[0].stem)
                 return f"先生，{hits[0].stem}已打开。"
             # App Paths registered programs (e.g. chrome / code / wechat / douyin)
             exe = _app_path(target)
@@ -936,6 +1005,43 @@ def _evolve_command(raw, clean, d):
     return None
 
 
+_CMD_VERBS = ("打开", "关闭", "关掉", "调高", "调低", "调大", "调小", "放大", "查一下", "看看",
+              "播放", "暂停", "下一首", "上一首", "记住", "忘了", "忘记", "提醒我", "记一下",
+              "扫描并分类", "扫描局域网", "唤醒", "把系统音量", "调音量")
+
+
+def _trim_to_verb(clean):
+    """识别文本常在动词前粘了垃圾词（「此为打开音乐」）——截到动词开头再试。"""
+    for v in _CMD_VERBS:
+        i = clean.find(v)
+        if i > 0:
+            return clean[i:]
+    return None
+
+
+_POLITE_HEAD = ("帮我", "请帮我", "请你", "请", "你给我", "给我", "你帮我", "你能帮我", "你能不能",
+                "可不可以", "可以", "能不能", "麻烦你", "麻烦")
+_POLITE_TAIL = ("好吗", "行吗", "一下吧", "吧", "呢", "啊", "呀")
+
+
+def _strip_polite(clean):
+    """「帮我打开音乐」「现在几点呀」这种口头包装剥掉，留下核心指令。"""
+    s = clean
+    changed = True
+    while changed:
+        changed = False
+        for h in _POLITE_HEAD:
+            if s.startswith(h) and len(s) > len(h) + 1:
+                s = s[len(h):]
+                changed = True
+                break
+    for t in _POLITE_TAIL:
+        if s.endswith(t) and len(s) > len(t) + 1:
+            s = s[:-len(t)]
+            break
+    return s
+
+
 def race_answer(text, timeout=5, allow_network=True):
     """Local fast pack with on-device learning. None -> Hermes."""
     raw = text or ""
@@ -948,6 +1054,15 @@ def race_answer(text, timeout=5, allow_network=True):
         raw = d["aliases"][clean]
         clean = re.sub(r"[\s，,。.!?！？]+", "", raw)
     out = _race_answer_inner(raw, timeout, allow_network)
+    if not out:
+        # 语音识别常带口头包装或把句首抠坏（「帮我打开音乐」「此为打开音乐」）→ 清洗后再试
+        for cand in (_strip_polite(clean), _trim_to_verb(clean),
+                     _strip_polite(_trim_to_verb(clean) or "")):
+            if cand and cand != clean:
+                out = _race_answer_inner(cand, timeout, allow_network)
+                if out:
+                    raw, clean = cand, cand
+                    break
     if d["enabled"] and clean:
         if out:
             d["counts"][clean] = d["counts"].get(clean, 0) + 1
