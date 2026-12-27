@@ -63,16 +63,88 @@ _PROC_ALIASES = {
 }
 
 
+_MUSIC_PROCS = ("cloudmusic.exe", "qqmusic.exe", "kugou.exe", "spotify.exe")
+
+
+def _audio_peak(sub, secs=0.6):
+    """这个进程最近有没有在出声（0..1）；pycaw 不在就返回 None。"""
+    try:
+        from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+    except Exception:
+        return None
+    import time as _t
+    mx, t0 = 0.0, _t.time()
+    while _t.time() - t0 < secs:
+        for s in AudioUtilities.GetAllSessions():
+            try:
+                n = (s.Process.name() if s.Process else "") or ""
+            except Exception:
+                continue
+            if sub in n.lower():
+                try:
+                    mx = max(mx, s._ctl.QueryInterface(IAudioMeterInformation).GetPeakValue())
+                except Exception:
+                    pass
+        _t.sleep(0.05)
+    return mx
+
+
+def _ensure_playing(proc_names, label=""):
+    """网易云/QQ音乐 打开了但停在暂停：前台窗口按一下空格就开始放。返回 (是否在放, 动作说明)。"""
+    import time as _t
+    try:
+        from . import winutil
+    except Exception:
+        winutil = None
+    for pname in proc_names or ():
+        # 只查真正在跑的进程，别为没装的播放器白等几秒
+        if winutil is not None and not winutil.find_pids(pname):
+            continue
+        pk = _audio_peak(pname, 0.4)
+        if pk is None:
+            return False, ""
+        if pk > 0.01:
+            return True, "已经在放"
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            u.keybd_event(0x20, 0, 0, 0)
+            _t.sleep(0.08)
+            u.keybd_event(0x20, 0, 2, 0)
+        except Exception:
+            return False, ""
+        _t.sleep(0.45)
+        if (_audio_peak(pname, 0.7) or 0) > 0.01:
+            return True, "按了播放"
+        break
+    return False, ""
+
+
 def _bring_window(proc_names, title_kw=None):
-    """把已在运行的这些进程的主窗口调到前台；没找到返回 False。"""
+    """把已在运行的这些进程的主窗口调到前台；没找到返回 False。
+
+    跳过「桌面歌词」这类小工具窗口 —— 之前把焦点给了它，结果空格/按键全打在歌词窗上。
+    """
     try:
         from . import winutil
     except Exception:
         return False
+    _skip = ("桌面歌词", "歌词", "mini", "托盘")
+
+    def _title(hwnd):
+        import ctypes
+        b = ctypes.create_unicode_buffer(256)
+        ctypes.windll.user32.GetWindowTextW(hwnd, b, 256)
+        return b.value or ""
+
     for pname in proc_names or ():
         for pid in winutil.find_pids(pname):
-            ws = winutil.visible_windows(pid)
-            for hwnd, _area, _w, _h in ws[:1]:
+            for hwnd, area, w, h in winutil.visible_windows(pid):
+                t = _title(hwnd)
+                if not t or any(sk in t for sk in _skip):
+                    continue
+                if w < 320 or h < 200:      # 主窗口不会这么小
+                    continue
                 if winutil.force_foreground(hwnd):
                     return True
     if title_kw:
@@ -550,7 +622,14 @@ def _work(raw, clean):
         try:
             # 已经开着就先切到前台：不然「打开音乐」只是往托盘里的网易云再发一次启动，等于没反应
             procs = _proc_names_for(target)
+            is_music = bool(procs) and any(p in _MUSIC_PROCS for p in procs)
             if procs and _bring_window(procs, target):
+                if is_music:
+                    playing, act = _ensure_playing(procs, target)
+                    if playing:
+                        if act == "已经在放":
+                            return f"先生，{target}正放着呢，给您切到前面了。"
+                        return f"先生，{target}给您开了，刚才是暂停着的，我替您按了播放。"
                 return f"先生，{target}已开着，给您切到前面了。"
             if target.lower() in apps:
                 cmd = apps[target.lower()]
@@ -583,7 +662,16 @@ def _work(raw, clean):
                 os.startfile(str(hits[0]))
                 # 让刚启动的程序窗口（如果马上就出现了）到前面，别只留一句口头承诺
                 time.sleep(0.8)
-                _bring_window(_proc_names_for(hits[0].stem), hits[0].stem)
+                _hw = _proc_names_for(hits[0].stem)
+                _bring_window(_hw, hits[0].stem)
+                if any(p in _MUSIC_PROCS for p in _hw):
+                    # 网易云刚起来常停在暂停，冷启动要等一会儿
+                    for _ in range(8):
+                        playing, act = _ensure_playing(_hw, hits[0].stem)
+                        if playing:
+                            return (f"先生，{hits[0].stem}已打开，"
+                                    + ("正放着呢。" if act == "已经在放" else "我替您按了播放。"))
+                        time.sleep(1.0)
                 return f"先生，{hits[0].stem}已打开。"
             # App Paths registered programs (e.g. chrome / code / wechat / douyin)
             exe = _app_path(target)
