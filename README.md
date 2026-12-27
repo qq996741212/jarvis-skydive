@@ -10,7 +10,7 @@
 | 能力 | 做法 |
 |---|---|
 | **说话条控制** | 按 `Ctrl+Alt+J` 唤出左下角说话条（左端是跳动的语音波纹，不再写名字），输入后回车 → 我用本机神经语音回报（英文 `en-GB-RyanNeural`，中文 `zh-CN-YunyangNeural`，自动按内容选） |
-| **不打断您** | 我会排队处理多条指令，逐条完整播放；说话时底部显示跳动的语音波纹徽标（只有波纹，不写名字；排队时右侧显示 `+n`，处理中显示「正在处理，先生…」）；按 `Ctrl+Alt+.` 或点击徽标立刻停 |
+| **不打断您** | 我会排队处理多条指令，逐条完整播放；说话时底部显示 13 根细竖条组成的跳动语音波纹徽标（不写名字；排队时右侧显示 `+n`，处理中显示「正在处理，先生…」）；按 `Ctrl+Alt+.` 或点击徽标立刻停 |
 | **焦点保护** | 说话条关闭后立即把焦点还给原窗口；空闲 20 秒自动收起；焦点转移时立刻收起，绝不留下打不进字的空条 |
 | **问候提醒** | 检测到 `Skydive.exe` 启动时，我先问候一句："晚上好，先生。" 问候语音预渲染，秒出 |
 | **空闲提醒** | 我在聆听但您离开键鼠超过 `remind_after`（默认 5 分钟）→ 右上角弹出提醒面板：**停止聆听** / **继续聆听**（后者静默 15 分钟），并念一句"贾维斯还在听，先生。" |
@@ -41,7 +41,7 @@ small 模型）→ 唤醒词正则（含“假为师/加维斯/贾伟…”等�
 - “现在几点/今天几号/星期几”等本机瞬时回答（日志 `voice: local fast answer`）。
 - 播报语速 `-4%` → `+8%`。
 - 即时应答音：指令进入 Hermes 的瞬间立刻播“好的，先生。”（英文 “Right away, sir.”），语音启动时已预渲染，1.9 秒的填空音
-  播完若 Hermes 还在忙，徽标自动切回 `◆ 正在处理，先生…`；`voice_ack` 可关，`voice_ack_text` 可换台词。
+  播完若 Hermes 还在忙，徽标自动切回「正在处理，先生…」；听到“贾维斯”后不再先答应“好的，先生。”——答得快就直接给答案，超过 `voice_ack_delay`（默认 3 秒）才随机说一句调皮话撑着，例如「别急，先生，这就给您刨根问底。」
 
 ## 本地快答包（Fast Pack，`jarvis/fastpack.py`）
 
@@ -254,8 +254,9 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 | `kilo_fallback` | `true` | 主线路全挂时的免费备胎：Kilo Gateway 匿名通道（不用 key，只有 `:free` 模型） |
 | `kilo_base` | `https://api.kilo.ai/api/gateway` | Kilo Gateway 地址（匿名请求**不要**带 Authorization 头，带假 key 会 401） |
 | `kilo_models` | `["upstage/solar-mini-4-5-free", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "kilo-auto/free", "reflection/beam-contributor"]` | 备胎按顺序试的免费模型（限流 429 就换下一个） |
-| `voice_ack` | `true` | 指令交给 Hermes 的瞬间先说一句填空（“好的，先生。” / “Right away, sir.”），盖住思考时间 |
-| `voice_ack_text` | `null` | 自定义填空那句话；`null`=按语言默认 |
+| `voice_ack` | `true` | 慢的时候才垫一句调皮话（默认不再说“好的，先生。”）：指令发出后先安静，等过 `voice_ack_delay` 还没答案才说一句（随机挑） |
+| `voice_ack_delay` | `3.0` | 等多久（秒）才开口打圆场；答得快于这个时间就一句都不插 |
+| `voice_ack_text` | `null` | 写了一句固定开场白 → 恢复老行为：指令一发出立刻说它；`null`=用“等久了才调皮一句” |
 | `voice_fastpack` | `true` | 本地快答包（时间/桌面/算数/备忘/开应用/天气…），命中就不走 Hermes |
 | `voice_direct` | `true` | 聊天类问题（不含“打开/删除/屏幕…”等动作词）直连 DeepSeek API 流式回答，逐句朗读，首句约 2–3 秒 |
 | `voice_direct_base` | `https://api.deepseek.com` | 直连流式通道的 base_url（key 取 `DEEPSEEK_API_KEY`） |

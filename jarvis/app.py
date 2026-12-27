@@ -72,6 +72,8 @@ DEFAULTS = {
                     "reflection/beam-contributor"],
     "voice_ack": True,
     "voice_ack_text": None,
+    # 回答要等多久才开口「打圆场」（秒）；之前不吭声，答得快就根本不插嘴
+    "voice_ack_delay": 3.0,
     "voice_fastpack": True,
     # streaming chat-only path (no tools): first sentence in ~2 s instead of ~5-7 s
     "voice_direct": True,
@@ -309,6 +311,7 @@ class JarvisApp:
         from .context import Context
         self.ctx = Context()          # session context: last list / last opened / history
         self.listener = None
+        self._ack_pending = None
         self._followup_after_speech = False
         self._voice_prompt_file = ROOT / "voice_prompt.txt"
 
@@ -343,7 +346,8 @@ class JarvisApp:
         self.hotkeys.start()
         self.watcher.start()
         self._start_tray()
-        self.speaker.prewarm(all_greetings() + ["好的，先生。", "Right away, sir."])
+        self.speaker.prewarm(all_greetings() + ["好的，先生。", "Right away, sir."]
+                             + list(self._ACK_LINES_ZH) + list(self._ACK_LINES_EN))
         if self.run.get("voice_control"):
             self._start_listener()
         try:
@@ -550,6 +554,30 @@ class JarvisApp:
         lang = self.run.get("lang", "zh")
         return self.cfg.get("voice_ack_text") or ("好的，先生。" if lang == "zh" else "Right away, sir.")
 
+    _ACK_LINES_ZH = (
+        "先生稍等，我正翻箱倒柜地找呢。",
+        "别急，先生，这就给您刨根问底。",
+        "在查了在查了，先生，我这脑子转得慢您又不是不知道。",
+        "先生稍候，给我三秒钟，我保证不偷懒。",
+        "嗯……让我想想，先生，这题有点费脑子。",
+        "马上就好，先生，我正跟电脑商量呢。",
+        "先生别催，好东西都得多等一会儿。",
+        "这就来，先生，我先把线头捋清楚。",
+    )
+    _ACK_LINES_EN = (
+        "One moment, sir — I am rummaging through the drawers.",
+        "Working on it, sir. Do not rush a good butler.",
+        "Give me three seconds, sir, I promise not to nap.",
+        "Thinking, sir. This one needs a little more brain grease.",
+    )
+
+    def ack_delay_line(self):
+        """等久了才说的调皮话（答得快就一句都不插）。"""
+        import random
+        if self.run.get("lang", "zh") == "zh":
+            return random.choice(self._ACK_LINES_ZH)
+        return random.choice(self._ACK_LINES_EN)
+
     def _voice_command(self, text):
         clean = re.sub(r"[\s，,。.!?！？]+", "", text)
         if clean in ("安静", "别说了", "停止", "闭嘴", "停", "不要说了", "安静点") or clean.lower() in ("stop", "quiet"):
@@ -578,10 +606,18 @@ class JarvisApp:
         if self.listener:
             self.listener.cancel_window()
         log(f"voice: command -> fast pack / Hermes: {text!r}")
+        self._ack_pending = None
         if self.cfg.get("voice_ack", True):
-            # play the filler immediately; the real reply queues behind it
-            self.speak(self.ack_text())
-            log(f"voice: ack {self.ack_text()!r}")
+            if self.cfg.get("voice_ack_text"):
+                # 明确配了一句固定开场白 → 还是立刻说（老行为）
+                self.speak(self.ack_text())
+                log(f"voice: ack {self.ack_text()!r}")
+            else:
+                # 默认不吭声：真答得快就不插嘴；等过 voice_ack_delay 才说一句调皮话
+                self._ack_pending = text
+                delay = float(self.cfg.get("voice_ack_delay") or 3.0)
+                self.ui.root.after(int(max(0.5, delay) * 1000),
+                                   lambda t=text: self.q.put(("ack_due", t)))
         self.ui.set_thinking(True)
         threading.Thread(target=self._ask_fast, args=(text,), daemon=True,
                          name="jarvis-hermes").start()
@@ -909,7 +945,7 @@ class JarvisApp:
             self.ui.set_badge(msg[1], msg[2])
             if not msg[1]:
                 if self.thinking:
-                    # the ack filler finished; put the thinking badge back while Hermes works
+                    # 一句说完了、还在等后面的 → 徽标切回「正在处理」
                     self.ui.set_thinking(True)
                 elif self._followup_after_speech and self.listener:
                     self._followup_after_speech = False
@@ -921,14 +957,24 @@ class JarvisApp:
             self.speak(line)
         elif kind == "voice_command":
             self._voice_command(msg[1])
+        elif kind == "ack_due":
+            # 等了 voice_ack_delay 还没出答案 → 说一句调皮话撑着，别让先生干等
+            if self._ack_pending == msg[1] and self.thinking:
+                line = self.ack_delay_line()
+                self._ack_pending = None
+                log(f"voice: ack {line!r} (delayed {self.cfg.get('voice_ack_delay')}s)")
+                self.speak(line)
         elif kind == "voice_sentence":
+            self._ack_pending = None
             self.speak(msg[1])
         elif kind == "voice_stream_done":
+            self._ack_pending = None
             self.thinking = False
             self.ui.set_thinking(False)
             self._followup_after_speech = True
             log("voice: stream done")
         elif kind == "voice_reply":
+            self._ack_pending = None
             self._voice_reply(msg[1])
         elif kind == "voice_timeout":
             log("voice: command window closed")
@@ -1136,6 +1182,8 @@ class JarvisApp:
 
     # --- settings ---------------------------------------------------------
     def speak(self, text):
+        if text:
+            self._ack_pending = None      # 真要开口了，那句打圆场的就免了
         self.speaker.say(text)
 
     def set_monitor(self, on):
@@ -1285,9 +1333,9 @@ class JarvisUI:
         inner = tk.Frame(self.bar, bg=BG)
         inner.pack(fill="both", expand=True, padx=1, pady=1)
         # 左边不放名字：一条会动的语音波纹
-        self.bar_wave = tk.Canvas(inner, width=46, height=22, bg=BG, bd=0,
+        self.bar_wave = tk.Canvas(inner, width=78, height=26, bg=BG, bd=0,
                                   highlightthickness=0)
-        self.bar_wave.pack(side="left", padx=(14, 10))
+        self.bar_wave.pack(side="left", padx=(14, 12))
         self.entry = tk.Entry(inner, bg=BG, fg=FG, insertbackground=ACCENT,
                               relief="flat", font=("Segoe UI", 13),
                               highlightthickness=0, bd=0)
@@ -1304,7 +1352,7 @@ class JarvisUI:
         self.badge.withdraw()
         binner = tk.Frame(self.badge, bg=BG)
         binner.pack(fill="both", expand=True, padx=1, pady=1)
-        self.badge_wave = tk.Canvas(binner, width=44, height=20, bg=BG, bd=0,
+        self.badge_wave = tk.Canvas(binner, width=78, height=22, bg=BG, bd=0,
                                     highlightthickness=0, cursor="hand2")
         self.badge_wave.pack(side="left", padx=(12, 4), pady=3)
         self.badge_label = tk.Label(binner, text="", bg=BG, fg=ACCENT,
@@ -1364,12 +1412,12 @@ class JarvisUI:
         cv.delete("all")
         w = int(cv.cget("width"))
         h = int(cv.cget("height"))
-        n, bw = 5, 3
+        n, bw = 13, 2
         gap = (w - n * bw) / (n + 1)
         cy = h / 2.0
         for i in range(n):
-            v = abs(math.sin(phase + i * 0.85)) * 0.62 + abs(math.sin(phase * 0.53 + i * 1.7)) * 0.38
-            hh = max(3.0, min(h - 2.0, (h - 2.0) * (0.22 + 0.78 * amp * v)))
+            v = abs(math.sin(phase + i * 0.62)) * 0.62 + abs(math.sin(phase * 0.53 + i * 1.27)) * 0.38
+            hh = max(2.0, min(h - 2.0, (h - 2.0) * (0.18 + 0.82 * amp * v)))
             x = gap + i * (bw + gap) + bw / 2.0
             cv.create_line(x, cy - hh / 2.0, x, cy + hh / 2.0, fill=ACCENT, width=bw,
                            capstyle="round")
@@ -1502,8 +1550,8 @@ class JarvisUI:
     def _show_badge(self, text=""):
         self.badge_label.configure(text=text or "")
         self.badge.update_idletasks()
-        w = 44 + 28 + (self.badge_label.winfo_reqwidth() if text else 0) + 4
-        w = max(72, w)
+        w = 78 + 28 + (self.badge_label.winfo_reqwidth() if text else 0) + 4
+        w = max(106, w)
         h = max(26, self.badge_label.winfo_reqheight() + 4)
         self._place_bar(self.badge, w, h, above=True)
         self.badge.deiconify()

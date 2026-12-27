@@ -47,5 +47,5 @@
   "mic_agc_max": 20.0,
   "mic_denoise": true,
   "speaker_volume": 100,
-  "mic_level": 50
+  "mic_level": 100
 }
