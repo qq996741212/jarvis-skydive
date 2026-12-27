@@ -280,7 +280,8 @@ class Speaker:
 
     def _duck_load(self):
         try:
-            return json.loads(self._DUCK_FILE.read_text(encoding="utf-8"))
+            raw = json.loads(self._DUCK_FILE.read_text(encoding="utf-8"))
+            return {int(k): float(v) for k, v in raw.items()}   # JSON 键是字符串，要转回 int
         except Exception:
             return {}
 

@@ -249,6 +249,10 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 | `duck_level` | `22` | 压到的百分比（实测 1.0 → 0.22，播完回 1.0） |
 | `mic_level` | `50` | **我的音量 / 麦克风灵敏度**（0–100）：换算成自动增益上限 `2 + level×0.38` 倍（0→2×，50→21×，100→40×），越大越能听到小声 |
 | `mic_denoise` | `true` | 谱减降噪（先压掉稳态本底噪声，再自动增益，喂 Vosk 前） |
+| `asr_engine` | `whisper` | 语音识别引擎：`whisper`（faster-whisper，方言口音/普通话都更准）或 `vosk`（旧引擎） |
+| `whisper_model` | `medium` | whisper 模型：`medium`（1.5 GB，本地在 `models/whisper/medium/`）；`small` 更快但「浏览器」会听错 |
+| `whisper_device` / `whisper_compute` | `cuda` / `float16` | 3060 Ti 上 0.2–0.7 秒一句；没有 CUDA 就自动退 CPU int8（约 4 秒一句） |
+| `whisper_prompt` | `null` | 识别偏置提示词（唤醒词+常用指令），`null` 用内置那份 |
 | `voice_fast_answers` | `true` | “现在几点/今天几号”等直接本地答，不走 Hermes（毫秒级） |
 | `voice_lean` | `true` | Hermes 调用走精简模式：`--ignore-rules`（不注入规则/记忆/技能）+ 限定工具集 |
 | `voice_toolsets` | `terminal,file,web,computer_use` | 精简模式下启用的工具集（加上 `computer_use` 才有桌面操控） |

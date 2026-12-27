@@ -52,6 +52,12 @@ DEFAULTS = {
     "mic_agc_target": 0.09,
     "mic_agc_max": 20.0,
     "mic_denoise": True,
+    # 语音识别引擎：whisper（faster-whisper，方言/口音友好）或 vosk（旧引擎）
+    "asr_engine": "whisper",
+    "whisper_model": "medium",
+    "whisper_device": "cuda",
+    "whisper_compute": "float16",
+    "whisper_prompt": None,
     # 三秋「语音」页的两个滑块：贾维斯的播报音量 / 我的麦克风灵敏度（0..100）
     "speaker_volume": 100,
     "mic_level": 50,
@@ -400,12 +406,7 @@ class JarvisApp:
         except Exception as exc:
             log(f"voice control: listener unavailable: {exc}")
             return
-        model_dir = listener_mod.select_model_dir(ROOT / "models")
-        if not model_dir:
-            log("voice control: no Vosk model under models/")
-            return
-        self.listener = listener_mod.Listener(
-            model_dir, self.cfg.get("wake_words") or ["贾维斯", "小贾", "jarvis"],
+        _common = dict(
             on_wake=lambda: self.q.put(("voice_wake",)),
             on_command=lambda text: self.q.put(("voice_command", text)),
             on_timeout=lambda: self.q.put(("voice_timeout",)),
@@ -415,7 +416,31 @@ class JarvisApp:
             auto_gain=bool(self.cfg.get("mic_auto_gain", True)),
             agc_target=float(self.cfg.get("mic_agc_target") or 0.09),
             agc_max=(2.0 + float(self.cfg.get("mic_level", 50) or 0) * 0.38),
-            denoise=bool(self.cfg.get("mic_denoise", True)))
+            denoise=bool(self.cfg.get("mic_denoise", True)),
+        )
+        _wake = self.cfg.get("wake_words") or ["贾维斯", "小贾", "jarvis"]
+        engine = str(self.cfg.get("asr_engine") or "whisper").lower()
+        if engine == "whisper":
+            try:
+                from . import whisper_listener as wl_mod
+                self.listener = wl_mod.WhisperListener(
+                    _wake,
+                    model_name=self.cfg.get("whisper_model") or "small",
+                    device=self.cfg.get("whisper_device") or "cuda",
+                    compute_type=self.cfg.get("whisper_compute") or "float16",
+                    download_root=str(ROOT / "models" / "whisper"),
+                    prompt=self.cfg.get("whisper_prompt"),
+                    **_common)
+                self.listener.start()
+                log(f"voice control: whisper ({self.cfg.get('whisper_model') or 'small'})")
+                return
+            except Exception as exc:
+                log(f"voice control: whisper unavailable ({exc}); falling back to Vosk")
+        model_dir = listener_mod.select_model_dir(ROOT / "models")
+        if not model_dir:
+            log("voice control: no Vosk model under models/")
+            return
+        self.listener = listener_mod.Listener(model_dir, _wake, **_common)
         self.listener.start()
 
     def _stop_listener(self):
