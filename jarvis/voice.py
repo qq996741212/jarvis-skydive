@@ -98,10 +98,11 @@ class Speaker:
     """Serialised speech queue with stop / replay support."""
 
     def __init__(self, voice_en="en-GB-RyanNeural", voice_zh="zh-CN-YunyangNeural",
-                 rate="-4%", on_state=None, log=print, volume=1.0):
+                 rate="-4%", on_state=None, log=print, volume=1.0, boost_db=8.0):
         self.voice_en = voice_en
         self.voice_zh = voice_zh
         self.rate = rate
+        self.boost_db = float(boost_db or 0.0)   # TTS 原始输出偏轻（mean -27 dB），统一抬 +8 dB
         # 播报音量 0..1（只影响 Jarvis 自己的播放，不动系统音量）；mp3 走 MCI setaudio，
         # 老缓存里的 wav 由 ffmpeg 另存一份压低过的副本。
         try:
@@ -234,9 +235,9 @@ class Speaker:
                 pass
             kind = "mpegvideo" if str(wav).lower().endswith(".mp3") else "waveaudio"
             vol = float(self.volume)
-            path = wav
+            path = self._boost(wav)
             if kind == "waveaudio" and vol < 0.999:
-                path = self._scaled_wav(wav, vol)
+                path = self._scaled_wav(path, vol)
             mci(f'open "{path}" type {kind} alias jarvis')
             self._device_open = True
             self._open_kind = kind
@@ -276,6 +277,24 @@ class Speaker:
             return out
         except Exception as exc:
             self.log(f"[voice] volume scale failed: {exc}")
+            return p
+
+    def _boost(self, path):
+        """把 TTS 原始音频抬 loudness：ffmpeg volume + alimiter（限幅防削波），按 dB 缓存。"""
+        db = self.boost_db
+        if db <= 0.05:
+            return path
+        p = Path(path)
+        out = CACHE / f"{p.stem}-b{int(round(db))}{p.suffix}"
+        if out.exists() and out.stat().st_size > 1000:
+            return out
+        try:
+            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(p),
+                            "-af", f"volume={db:.1f}dB,alimiter=limit=0.95",
+                            str(out)], check=True)
+            return out
+        except Exception as exc:
+            self.log(f"[voice] boost failed: {exc}")
             return p
 
     def _render(self, text):

@@ -244,6 +244,7 @@ Skydive 每次回复后会按 `Ctrl+Alt+J`、把要说的话打进 JARVIS 条、
 | `mic_agc_target` | `0.09` | 自动增益的目标 RMS（占满量程比例，约 -21 dBFS）；正常音量不动，只抬小声 |
 | `mic_agc_max` | `20.0` | 旧键（没写 `mic_level` 时用）；现在上限由 `mic_level` 换算 |
 | `speaker_volume` | `100` | **贾维斯的音量**（0–100）：只压他自己播报的音量（mp3 走 MCI `setaudio`，wav 走 ffmpeg 压一份副本），不动系统音量 |
+| `speaker_gain_db` | `8.0` | TTS 原始输出偏轻（@12% 语速 mean 约 -27 dB），播前统一用 ffmpeg `volume=+8dB,alimiter` 抬亮再缓存；`0` = 原声。实测峰值 0.41 → 0.96 |
 | `mic_level` | `50` | **我的音量 / 麦克风灵敏度**（0–100）：换算成自动增益上限 `2 + level×0.38` 倍（0→2×，50→21×，100→40×），越大越能听到小声 |
 | `mic_denoise` | `true` | 谱减降噪（先压掉稳态本底噪声，再自动增益，喂 Vosk 前） |
 | `voice_fast_answers` | `true` | “现在几点/今天几号”等直接本地答，不走 Hermes（毫秒级） |

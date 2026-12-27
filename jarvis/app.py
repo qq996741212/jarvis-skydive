@@ -55,6 +55,8 @@ DEFAULTS = {
     # 三秋「语音」页的两个滑块：贾维斯的播报音量 / 我的麦克风灵敏度（0..100）
     "speaker_volume": 100,
     "mic_level": 50,
+    # TTS 原始输出偏轻，统一抬多少 dB（0 = 原声；音量滑块仍然在它之上缩放）
+    "speaker_gain_db": 8.0,
     "voice_fast_answers": True,
     "voice_lean": True,
     "voice_toolsets": "terminal,file,web,computer_use",
@@ -320,7 +322,8 @@ class JarvisApp:
             rate=self.cfg["rate"],
             on_state=lambda speaking, waiting: self.q.put(("state", speaking, waiting)),
             log=log,
-            volume=(float(self.cfg.get("speaker_volume", 100) or 0) / 100.0))
+            volume=(float(self.cfg.get("speaker_volume", 100) or 0) / 100.0),
+            boost_db=float(self.cfg.get("speaker_gain_db", 8.0) or 0.0))
 
         self.watcher = watcher_mod.Watcher(
             on_tick=lambda listening, idle, running: self.q.put(("tick", listening, idle, running)),
