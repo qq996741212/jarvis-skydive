@@ -60,7 +60,25 @@ _PROC_ALIASES = {
     "终端": ("windowsterminal.exe", "wt.exe"), "vscode": ("code.exe",),
     "bilibili": ("bilibili.exe",), "哔哩哔哩": ("bilibili.exe",),
     "钉钉": ("dingtalk.exe",), "飞书": ("feishu.exe",), "企业微信": ("wxwork.exe",),
+    # UU 远程（进程名 GameViewer.exe）；语音常听成「优优远程 / 网易优优远程」
+    "uu": ("gameviewer.exe",), "uu远程": ("gameviewer.exe",), "网易uu": ("gameviewer.exe",),
+    "网易uu远程": ("gameviewer.exe",), "优优": ("gameviewer.exe",), "优优远程": ("gameviewer.exe",),
+    "网易优优远程": ("gameviewer.exe",), "网易优优": ("gameviewer.exe",),
+    "gameviewer": ("gameviewer.exe",), "远程": ("gameviewer.exe",),
 }
+
+
+# 语音把通用量词/语气助词粘在程序名后面（「网易优优远程的」「抖音啊」）
+_ASR_NOISE_WORDS = ("的", "了", "啊", "呀", "呢", "吧", "嘛", "哦", "哈")
+
+
+def _norm_target(t):
+    """把识别出来的程序名洗一遍：优优→UU、去掉尾巴助词。"""
+    s = (t or "").strip()
+    s = s.replace("优优", "UU").replace("悠悠", "UU").replace("优U", "UU")
+    while s and s[-1] in _ASR_NOISE_WORDS and len(s) > 1:
+        s = s[:-1]
+    return s
 
 
 _MUSIC_PROCS = ("cloudmusic.exe", "qqmusic.exe", "kugou.exe", "spotify.exe")
@@ -614,7 +632,7 @@ def _work(raw, clean):
             "截图工具": "SnippingTool.exe", "录音机": "SoundRecorder.exe"}
     m = re.match(r"^打开(.+)$", clean)
     if m:
-        target = m.group(1).strip()
+        target = _norm_target(m.group(1).strip())
         home = Path.home()
         folders = {"下载文件夹": home / "Downloads", "文档文件夹": home / "Documents",
                    "桌面文件夹": _desktop(), "下载": home / "Downloads",

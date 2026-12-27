@@ -587,6 +587,7 @@ class JarvisApp:
         return random.choice(self._ACK_LINES_EN)
 
     def _voice_command(self, text):
+        self.speaker.end_listen()      # 指令已收到，不再需要压低
         clean = re.sub(r"[\s，,。.!?！？]+", "", text)
         if clean in ("安静", "别说了", "停止", "闭嘴", "停", "不要说了", "安静点") or clean.lower() in ("stop", "quiet"):
             log("voice: stop speaking")
@@ -959,6 +960,7 @@ class JarvisApp:
                     self._followup_after_speech = False
                     self.listener.command_window(self.cfg.get("voice_followup", 10))
                     log("voice: follow-up window open")
+                    self.speaker.begin_listen()      # 听指令时也压低音乐，识别更准
         elif kind == "voice_wake":
             line = "在，先生。" if self.run.get("lang") == "zh" else "Yes, sir?"
             self._followup_after_speech = True
@@ -986,6 +988,7 @@ class JarvisApp:
             self._voice_reply(msg[1])
         elif kind == "voice_timeout":
             log("voice: command window closed")
+            self.speaker.end_listen()
         elif kind == "tick":
             self._on_tick(msg[1], msg[2], msg[3])
         elif kind == "speak":

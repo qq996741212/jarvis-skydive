@@ -112,6 +112,7 @@ class Speaker:
         except Exception:
             self.duck_level = 0.22
         self._ducked = {}          # pid -> 原音量
+        self._listen_hold = False
         # 播报音量 0..1（只影响 Jarvis 自己的播放，不动系统音量）；mp3 走 MCI setaudio，
         # 老缓存里的 wav 由 ffmpeg 另存一份压低过的副本。
         try:
@@ -236,7 +237,8 @@ class Speaker:
                 # stay "busy" while more sentences are queued: no idle flicker between
                 # streamed sentences, and the follow-up window only opens when all is spoken
                 if gen == self._gen and self._q.empty():
-                    self._unduck()       # 都说完了，把别人的音量放回去
+                    if not self._listen_hold:
+                        self._unduck()   # 都说完了、也没在听指令，把别人的音量放回去
                     self._busy = False
                     self._notify()
 
@@ -325,6 +327,17 @@ class Speaker:
             self._DUCK_FILE.unlink()
         except Exception:
             pass
+
+    def begin_listen(self):
+        """开始听指令：也把音乐/视频压低（不然识别会被盖）。"""
+        self._listen_hold = True
+        if not self._busy:
+            self._duck()
+
+    def end_listen(self):
+        self._listen_hold = False
+        if not self._busy and self._q.empty():
+            self._unduck()
 
     def _play(self, wav, gen):
         self._duck()                     # 开口前先把音乐/视频压下去
