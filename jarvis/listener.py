@@ -260,6 +260,17 @@ class Listener(threading.Thread):
         self.ready = False
 
     # --- public controls (called from other threads) ----------------------
+    def set_sensitivity(self, level):
+        """麦克风灵敏度 0..100（越大越能听到小声）：直接改 AGC 上限，立刻生效。"""
+        try:
+            lv = max(0.0, min(100.0, float(level)))
+        except Exception:
+            return
+        max_gain = 2.0 + lv * 0.38  # 0 → 2x, 50 → 21x, 100 → 40x
+        if self._agc is not None:
+            self._agc.max_gain = max_gain
+        self.log(f"[voice-in] mic sensitivity {lv:.0f}% -> max gain x{max_gain:.1f}")
+
     def command_window(self, seconds=10.0):
         """Treat the next utterance as a command without needing the wake word."""
         self._state = "command"

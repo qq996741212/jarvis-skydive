@@ -98,10 +98,16 @@ class Speaker:
     """Serialised speech queue with stop / replay support."""
 
     def __init__(self, voice_en="en-GB-RyanNeural", voice_zh="zh-CN-YunyangNeural",
-                 rate="-4%", on_state=None, log=print):
+                 rate="-4%", on_state=None, log=print, volume=1.0):
         self.voice_en = voice_en
         self.voice_zh = voice_zh
         self.rate = rate
+        # 播报音量 0..1（只影响 Jarvis 自己的播放，不动系统音量）；mp3 走 MCI setaudio，
+        # 老缓存里的 wav 由 ffmpeg 另存一份压低过的副本。
+        try:
+            self.volume = max(0.0, min(1.0, float(volume)))
+        except Exception:
+            self.volume = 1.0
         # on_state(speaking: bool, waiting: int) is called from worker threads
         self.on_state = on_state or (lambda speaking, waiting: None)
         self.log = log
@@ -111,12 +117,27 @@ class Speaker:
         self._busy = False
         self._mci_lock = threading.Lock()
         self._device_open = False
+        self._open_kind = None
         self._worker = threading.Thread(target=self._run, daemon=True, name="jarvis-voice")
         self._worker.start()
 
     # --- public API -------------------------------------------------------
     def voice_for(self, text):
         return self.voice_zh if is_chinese(text) else self.voice_en
+
+    def set_volume(self, v):
+        """0..1；正在播的那句立刻跟着变，不用等下一句。"""
+        try:
+            self.volume = max(0.0, min(1.0, float(v)))
+        except Exception:
+            return
+        with self._mci_lock:
+            if self._device_open and self._open_kind == "mpegvideo":
+                try:
+                    mci(f"setaudio jarvis volume to {int(self.volume * 1000)}")
+                except Exception as exc:
+                    self.log(f"[voice] setaudio failed: {exc}")
+            # waveaudio（老缓存）没法中途改音量：下一句会按新音量重放
 
     def say(self, text, interrupt=False):
         clean = speechify(text)
@@ -212,8 +233,18 @@ class Speaker:
             except Exception:
                 pass
             kind = "mpegvideo" if str(wav).lower().endswith(".mp3") else "waveaudio"
-            mci(f'open "{wav}" type {kind} alias jarvis')
+            vol = float(self.volume)
+            path = wav
+            if kind == "waveaudio" and vol < 0.999:
+                path = self._scaled_wav(wav, vol)
+            mci(f'open "{path}" type {kind} alias jarvis')
             self._device_open = True
+            self._open_kind = kind
+            if kind == "mpegvideo" and vol < 0.999:
+                try:
+                    mci(f"setaudio jarvis volume to {int(vol * 1000)}")
+                except Exception as exc:
+                    self.log(f"[voice] setaudio failed: {exc}")
             mci("play jarvis")
         try:
             while True:
@@ -232,6 +263,20 @@ class Speaker:
                 except Exception:
                     pass
                 self._device_open = False
+
+    def _scaled_wav(self, wav, vol):
+        """wav 播放没法用 MCI setaudio，用 ffmpeg 另存一份压低音量的副本（按音量缓存）。"""
+        p = Path(wav)
+        out = CACHE / f"{p.stem}-v{int(round(vol * 100))}.wav"
+        if out.exists() and out.stat().st_size > 1000:
+            return out
+        try:
+            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", str(p),
+                            "-filter:a", f"volume={vol:.3f}", str(out)], check=True)
+            return out
+        except Exception as exc:
+            self.log(f"[voice] volume scale failed: {exc}")
+            return p
 
     def _render(self, text):
         """edge-tts mp3 straight to MCI: no ffmpeg pass (was ~0.1-0.3 s per new sentence)."""

@@ -52,6 +52,9 @@ DEFAULTS = {
     "mic_agc_target": 0.09,
     "mic_agc_max": 20.0,
     "mic_denoise": True,
+    # 三秋「语音」页的两个滑块：贾维斯的播报音量 / 我的麦克风灵敏度（0..100）
+    "speaker_volume": 100,
+    "mic_level": 50,
     "voice_fast_answers": True,
     "voice_lean": True,
     "voice_toolsets": "terminal,file,web,computer_use",
@@ -313,7 +316,8 @@ class JarvisApp:
             voice_en=self.cfg["voice_en"], voice_zh=self.cfg["voice_zh"],
             rate=self.cfg["rate"],
             on_state=lambda speaking, waiting: self.q.put(("state", speaking, waiting)),
-            log=log)
+            log=log,
+            volume=(float(self.cfg.get("speaker_volume", 100) or 0) / 100.0))
 
         self.watcher = watcher_mod.Watcher(
             on_tick=lambda listening, idle, running: self.q.put(("tick", listening, idle, running)),
@@ -342,6 +346,10 @@ class JarvisApp:
         self.speaker.prewarm(all_greetings() + ["好的，先生。", "Right away, sir."])
         if self.run.get("voice_control"):
             self._start_listener()
+        try:
+            self._cfg_mtime = CONFIG_PATH.stat().st_mtime
+        except Exception:
+            self._cfg_mtime = None
         self.ui.root.after(16, self._pump)
         if getattr(self.args, "simulate_voice", None):
             self.ui.root.after(2500, lambda: self.q.put(("voice_command", self.args.simulate_voice)))
@@ -394,7 +402,7 @@ class JarvisApp:
             log=log,
             auto_gain=bool(self.cfg.get("mic_auto_gain", True)),
             agc_target=float(self.cfg.get("mic_agc_target") or 0.09),
-            agc_max=float(self.cfg.get("mic_agc_max") or 20.0),
+            agc_max=(2.0 + float(self.cfg.get("mic_level", 50) or 0) * 0.38),
             denoise=bool(self.cfg.get("mic_denoise", True)))
         self.listener.start()
 
@@ -846,7 +854,49 @@ class JarvisApp:
                 except Exception:
                     log("handler error: " + traceback.format_exc())
         finally:
+            self._pump_n = getattr(self, "_pump_n", 0) + 1
+            if self._pump_n % 60 == 0:   # ~1 s：看三秋有没有改 config.json 里的音量
+                try:
+                    self._check_cfg_live()
+                except Exception:
+                    log("cfg watch error: " + traceback.format_exc())
             self.ui.root.after(16, self._pump)
+
+    # --- 音量：三秋「语音」页写的 speaker_volume / mic_level，热加载不重启 ------
+    def _apply_volume_cfg(self, spk=None, mic=None, src="config"):
+        if spk is not None:
+            try:
+                v = int(round(max(0.0, min(100.0, float(spk)))))
+            except Exception:
+                v = None
+            if v is not None and v != self.cfg.get("speaker_volume"):
+                self.cfg["speaker_volume"] = v
+                self.speaker.set_volume(v / 100.0)
+                log(f"volume: 贾维斯播报 {v}% ({src})")
+        if mic is not None:
+            try:
+                lv = int(round(max(0.0, min(100.0, float(mic)))))
+            except Exception:
+                lv = None
+            if lv is not None and lv != self.cfg.get("mic_level"):
+                self.cfg["mic_level"] = lv
+                if self.listener is not None:
+                    self.listener.set_sensitivity(lv)
+                log(f"volume: 我的麦克风灵敏度 {lv}% ({src})")
+
+    def _check_cfg_live(self):
+        try:
+            m = CONFIG_PATH.stat().st_mtime
+        except Exception:
+            return
+        if m == getattr(self, "_cfg_mtime", None):
+            return
+        self._cfg_mtime = m
+        try:
+            disk = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        self._apply_volume_cfg(disk.get("speaker_volume"), disk.get("mic_level"))
 
     def _handle(self, msg):
         kind = msg[0]
@@ -1234,8 +1284,10 @@ class JarvisUI:
         self.bar.withdraw()
         inner = tk.Frame(self.bar, bg=BG)
         inner.pack(fill="both", expand=True, padx=1, pady=1)
-        tk.Label(inner, text="JARVIS", bg=BG, fg=ACCENT,
-                 font=("Segoe UI", 12, "bold")).pack(side="left", padx=(16, 10))
+        # 左边不放名字：一条会动的语音波纹
+        self.bar_wave = tk.Canvas(inner, width=46, height=22, bg=BG, bd=0,
+                                  highlightthickness=0)
+        self.bar_wave.pack(side="left", padx=(14, 10))
         self.entry = tk.Entry(inner, bg=BG, fg=FG, insertbackground=ACCENT,
                               relief="flat", font=("Segoe UI", 13),
                               highlightthickness=0, bd=0)
@@ -1252,10 +1304,14 @@ class JarvisUI:
         self.badge.withdraw()
         binner = tk.Frame(self.badge, bg=BG)
         binner.pack(fill="both", expand=True, padx=1, pady=1)
-        self.badge_label = tk.Label(binner, text="●  JARVIS SPEAKING", bg=BG, fg=ACCENT,
-                                    font=("Segoe UI", 10, "bold"), padx=14, pady=6)
-        self.badge_label.pack()
-        self.badge_label.bind("<Button-1>", lambda e: self.app.speaker.stop())
+        self.badge_wave = tk.Canvas(binner, width=44, height=20, bg=BG, bd=0,
+                                    highlightthickness=0, cursor="hand2")
+        self.badge_wave.pack(side="left", padx=(12, 4), pady=3)
+        self.badge_label = tk.Label(binner, text="", bg=BG, fg=ACCENT,
+                                    font=("Segoe UI", 10, "bold"), padx=6, pady=6)
+        self.badge_label.pack(side="left")
+        for w in (self.badge_wave, self.badge_label, binner):
+            w.bind("<Button-1>", lambda e: self.app.speaker.stop())
 
         # --- reminder panel -------------------------------------------------
         self.reminder = tk.Toplevel(self.root)
@@ -1284,6 +1340,39 @@ class JarvisUI:
         self.rem_primary.pack(side="right")
         self.rem_primary.bind("<Button-1>", lambda e: self.app.q.put(("stop_now",)))
         self.rem_secondary.bind("<Button-1>", lambda e: self.app.q.put(("snooze",)))
+
+        self._wave_phase = 0.0
+        self.root.after(90, self._animate)
+
+    # --- 语音波纹（代替原来的 JARVIS / ● JARVIS SPEAKING 文字） ------------
+    def _animate(self):
+        self._wave_phase += 0.55
+        amp_bar = 1.0 if self.app.speaker.speaking else 0.35
+        try:
+            if self.bar.winfo_ismapped():
+                self._draw_wave(self.bar_wave, self._wave_phase, amp_bar)
+            if self.badge.winfo_ismapped():
+                amp = 0.55 if self._badge_key == ("thinking",) else 1.0
+                self._draw_wave(self.badge_wave, self._wave_phase, amp)
+        except Exception:
+            pass
+        self.root.after(90, self._animate)
+
+    @staticmethod
+    def _draw_wave(cv, phase, amp):
+        import math
+        cv.delete("all")
+        w = int(cv.cget("width"))
+        h = int(cv.cget("height"))
+        n, bw = 5, 3
+        gap = (w - n * bw) / (n + 1)
+        cy = h / 2.0
+        for i in range(n):
+            v = abs(math.sin(phase + i * 0.85)) * 0.62 + abs(math.sin(phase * 0.53 + i * 1.7)) * 0.38
+            hh = max(3.0, min(h - 2.0, (h - 2.0) * (0.22 + 0.78 * amp * v)))
+            x = gap + i * (bw + gap) + bw / 2.0
+            cv.create_line(x, cy - hh / 2.0, x, cy + hh / 2.0, fill=ACCENT, width=bw,
+                           capstyle="round")
 
     # --- geometry ---------------------------------------------------------
     def _work_area(self):
@@ -1394,30 +1483,33 @@ class JarvisUI:
         key = (waiting > 0, waiting)
         if key != self._badge_key:
             self._badge_key = key
-            label = "●  JARVIS SPEAKING" + (f"  (+{waiting})" if waiting > 0 else "")
-            log(f"badge: {label}")
-            self._show_badge(label)
+            text = f"+{waiting}" if waiting > 0 else ""
+            log("badge: wave" + (f" (+{waiting})" if waiting > 0 else ""))
+            self._show_badge(text)
 
     # --- thinking badge (voice command being processed) -------------------
     def set_thinking(self, on):
         if on:
             self._badge_key = ("thinking",)
-            label = "◆  正在处理，先生…" if self.app.run.get("lang", "zh") == "zh" \
-                else "◆  Working on it, sir…"
+            text = "正在处理，先生…" if self.app.run.get("lang", "zh") == "zh" \
+                else "Working on it, sir…"
             log("badge: thinking")
-            self._show_badge(label)
+            self._show_badge(text)
         elif self._badge_key == ("thinking",):
             self._badge_key = None
             self.badge.withdraw()
 
-    def _show_badge(self, label):
-        self.badge_label.configure(text=label)
+    def _show_badge(self, text=""):
+        self.badge_label.configure(text=text or "")
         self.badge.update_idletasks()
-        w = max(180, self.badge_label.winfo_reqwidth() + 4)
-        h = self.badge_label.winfo_reqheight() + 4
+        w = 44 + 28 + (self.badge_label.winfo_reqwidth() if text else 0) + 4
+        w = max(72, w)
+        h = max(26, self.badge_label.winfo_reqheight() + 4)
         self._place_bar(self.badge, w, h, above=True)
         self.badge.deiconify()
         self.badge.lift()
+        self._draw_wave(self.badge_wave, self._wave_phase,
+                        0.55 if self._badge_key == ("thinking",) else 1.0)
 
     # --- reminder ---------------------------------------------------------
     def show_reminder(self, title, detail, primary, secondary):
