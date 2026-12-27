@@ -193,8 +193,9 @@ def _race_answer_inner(text, timeout=5, allow_network=True):
     if clean in ("音乐", "放音乐", "听音乐", "来点音乐", "放首歌", "来首歌", "听歌", "来点歌",
                  "放点音乐", "那个音乐") or (len(clean) <= 6 and clean.endswith("音乐")):
         clean = "打开音乐"
-    if clean in ("现在几点", "几点了", "报时", "时间", "现在几点了", "现在极点了", "精彩极点", "现在几点了呢",
-                 "现在几点钟", "什么时间", "现在什么时间", "几点了呀", "竞赛", "现在几点了呀"):
+    # 问时间：Vosk 几乎只会听成「精彩极点 / 绝点 / 极点」这类同音词，按关键词兜住而不是逐个列举
+    if clean in ("报时", "时间", "竞赛") or (
+            len(clean) <= 8 and any(w in clean for w in ("几点", "极点", "绝点", "精彩", "什么时间"))):
         return "local", f"先生，现在{now.hour}点{now.minute:02d}分。"
     if clean in ("今天几号", "今天星期几", "日期", "几号"):
         return "local", f"先生，今天{now.month}月{now.day}号，星期{'一二三四五六日'[now.weekday()]}。"
