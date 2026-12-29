@@ -46,6 +46,9 @@
   "mic_agc_target": 0.09,
   "mic_agc_max": 20.0,
   "mic_denoise": true,
+  "whisper_device": "cuda",
+  "whisper_compute": "float16",
+  "whisper_model": "medium",
   "speaker_volume": 100,
   "mic_level": 100
 }

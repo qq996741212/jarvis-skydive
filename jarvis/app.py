@@ -202,6 +202,46 @@ def idle_text(idle, lang):
     return f"{int(idle)} 秒" if lang == "zh" else f"{int(idle)} s"
 
 
+def is_mute_stop(text):
+    """「闭嘴/关闭/退下/别说了」这类叫停。
+
+    识别文本常带尾巴噪音（「关闭﹔没教你。」），所以除了整句相等，
+    还接受「以叫停词开头 + 后面没有具体对象」的短句；带对象的（关闭记事本/关掉窗口）不算。
+    """
+    clean = re.sub(r"[\s，,。.!?！？、；;：:\-]+", "", text or "")
+    clean = re.sub(r"^(喂|贾维斯|小贾|小维|阿维|哈喽|hello|hey)", "", clean, flags=re.I)
+    clean = re.sub(r"^(你|您|请你|麻烦)", "", clean)
+    if not clean:
+        return False
+    low = clean.lower()
+    if low in ("stop", "quiet", "shutup", "cancel", "shutup!", "stopit", "stopit!"):
+        return True
+    if clean in _STOP_EXACT:
+        return True
+    for w in _STOP_HEADS:
+        if clean.startswith(w):
+            rest = clean[len(w):]
+            if not _STOP_OBJ.search(rest):
+                return True
+    if len(clean) <= 10 and any(w in clean for w in _STOP_STRONG):
+        return True
+    return False
+
+
+_STOP_EXACT = {
+    "安静", "安静点", "别说了", "别说话", "不要说了", "别说", "闭嘴", "停", "停下", "停止", "停一下",
+    "够了", "行了", "退了", "退下", "你退下", "你走吧", "走开", "不用了", "算了", "别搜了", "别找了",
+    "关掉", "关闭", "关", "歇着", "去休息", "别吵", "别闹", "你闭嘴", "休息去", "一边去", "滚",
+}
+_STOP_HEADS = ("关闭", "关掉", "停了", "停下", "停止", "安静", "闭嘴", "退下", "别说了", "别说话",
+               "不用了", "算了", "别搜了", "别找了", "够了", "行了", "歇着", "先停")
+_STOP_STRONG = ("闭嘴", "退下", "别说了", "别说话", "别吵", "别搜了", "一边去")
+# 说明这是「关某个东西」的真实指令，不是叫停
+_STOP_OBJ = re.compile(
+    r"记事本|浏览器|音乐|抖音|微信|窗口|文件|文件夹|程序|电脑|屏幕|记事|qq|QQ|网易云|计算器|任务管理器|"
+    r"远程|视频|音量|下载|桌面|这个文件|这首歌|网页|标签页|当前|那个窗口|语音|对话|聊天|录音|进化")
+
+
 def stop_skydive(mic_active):
     """Guarded stop: must be frontmost before any Esc is sent. Returns a result tag."""
     pids = winutil.find_pids("skydive.exe")
@@ -613,11 +653,23 @@ class JarvisApp:
 
     def _voice_command(self, text):
         self.speaker.end_listen()      # 指令已收到，不再需要压低
-        clean = re.sub(r"[\s，,。.!?！？]+", "", text)
-        if clean in ("安静", "别说了", "停止", "闭嘴", "停", "不要说了", "安静点") or clean.lower() in ("stop", "quiet"):
-            log("voice: stop speaking")
+        clean = re.sub(r"[\s，,。.!?！？]+\s*", "", text)
+        if is_mute_stop(text):
+            # 先生叫停：不出声、不确认、更不许去调云端模型搜索
+            log(f"voice: stop/mute ({text!r})")
             self._stream_cancel.set()
-            self.speaker.stop()
+            self._ack_pending = None
+            self._followup_after_speech = False
+            try:
+                self.speaker.stop()
+            except Exception:
+                pass
+            if self.listener:
+                try:
+                    self.listener.cancel_window()
+                except Exception:
+                    pass
+            self.thinking = False
             return
         if self.cfg.get("voice_fast_answers", True) and self._fast_answer(clean):
             return
@@ -633,6 +685,10 @@ class JarvisApp:
                 return
         if self.thinking:
             log(f"voice: busy, ignoring {text!r}")
+            return
+        if len(clean) <= 2:
+            # 两个字的碎词（多半是噪音/口误）不值得去调云端模型
+            log(f"voice: too short, ignore {text!r}")
             return
         self.thinking = True
         self._followup_after_speech = False
